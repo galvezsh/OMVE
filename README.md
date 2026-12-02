@@ -142,6 +142,13 @@ Blocks 4, 5 and 7 can be turned off in the profile (`docker: {enabled: false}`, 
   holds the whole system) and a warning if OMV's e-mail is off.
 
 **7 · SpyTower, the dashboard**
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/spytower-banner-dark.png">
+    <img src="assets/logo/spytower-banner.png" alt="SpyTower — watch your server" width="330">
+  </picture>
+</p>
+
 - Own plugin `openmediavault-omve`: the **SpyTower** page (`http://server/spytower/`, with your
   OMV session) showing the state of the server, containers, virtual machines and storage, plus
   2 cards for the OMV dashboard (SpyTower · Status and SpyTower · Containers).
