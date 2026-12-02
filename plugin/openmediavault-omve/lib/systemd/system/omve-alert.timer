@@ -1,0 +1,10 @@
+[Unit]
+Description=OMVE: check for serious problems every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnActiveSec=2min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,292 @@
+# shellcheck shell=bash
+# @file storage.sh
+# @brief Block 3: ZFS pools, datasets, folders, permissions, OMV shared folders and Samba, from the profile.
+# @description
+#   Pools are imported or checked; they are created only when the profile describes their
+#   disks, every disk is free and (for disks with data) the user confirms by typing the pool
+#   name. Nothing is ever deleted or moved. With --dry-run every change is only printed.
+
+OMVE_DRY_RUN=0
+OMVE_NEW_UUID="fa4b1c66-ef79-11e5-87a0-0002b3a176b4"   # OMV's "new object" uuid
+
+# @description Run a changing command, or only print it with --dry-run.
+# @arg $@ string Command and its arguments.
+act() {
+  if (( OMVE_DRY_RUN )); then info "[prueba] $*"; return 0; fi
+  run "$@"
+}
+
+# @description Call an OMV RPC method and fail on an RPC error.
+# @arg $1 string Service.
+# @arg $2 string Method.
+# @arg $3 string Params as JSON (default {}).
+# @stdout The JSON response.
+omv_rpc() {
+  local out params='{}'
+  [[ -n "${3:-}" ]] && params=$3
+  out=$(omv-rpc -u admin "$1" "$2" "$params" 2>&1) || true
+  if grep -q '"error":{' <<< "$out"; then
+    log "RPC $1.$2 failed: $out"
+    die "OMV rechazó $1.$2: $(jq -r '.error.message' <<< "$out" 2>/dev/null || echo "$out")"
+  fi
+  printf '%s\n' "$out"
+}
+
+# @description Like omv_rpc, but returns 1 on an RPC error instead of stopping the script.
+# @arg $1 string Service.
+# @arg $2 string Method.
+# @arg $3 string Params as JSON.
+# @exitcode 1 The call failed (logged).
+omv_rpc_try() {
+  local out
+  out=$(omv-rpc -u admin "$1" "$2" "${3:-}" 2>&1) || true
+  if grep -q '"error":{' <<< "$out"; then log "RPC $1.$2 failed: $out"; return 1; fi
+  printf '%s\n' "$out"
+}
+
+# @description True if a pool with that name is imported.
+# @arg $1 string Pool name.
+pool_exists() { zpool list -H -o name "$1" >/dev/null 2>&1; }
+
+# @description True if a pool with that name can be imported (exported or from another install).
+# @arg $1 string Pool name.
+pool_importable() { grep -qE "^ *pool: $1\$" <<< "$(zpool import 2>/dev/null || true)"; }
+
+# @description Check that a disk given by its by-id name exists and is not in use.
+# @arg $1 string Name under /dev/disk/by-id/.
+# @stdout "free", "data" (has partitions or signatures) or "busy" (belongs to a pool / mounted).
+# @exitcode 1 The disk does not exist.
+disk_state() {
+  local dev="/dev/disk/by-id/$1" real
+  [[ -e "$dev" ]] || return 1
+  real=$(readlink -f "$dev")
+  if grep -q "$1" <<< "$(zpool status -P 2>/dev/null || true)" || \
+     [[ -n "$(lsblk -nro MOUNTPOINT "$real" | tr -d '[:space:]')" ]]; then
+    echo busy; return 0
+  fi
+  if [[ $(lsblk -nro NAME "$real" | wc -l) -gt 1 || -n "$(wipefs -n "$real" 2>/dev/null | tail -n +2)" ]]; then
+    echo data; return 0
+  fi
+  echo free
+}
+
+# @description Make sure a new pool can mount on its mountpoint: empty folders left there (OMV and
+#   Docker recreate share folders at boot even when the pool is missing) are removed; any file
+#   stops the script before a disk is touched.
+# @arg $1 string Mountpoint.
+# @arg $2 string Pool name (for messages).
+mountpoint_ready() {
+  local mp=$1 name=$2 files
+  [[ -d "$mp" ]] || return 0
+  [[ -z "$(findmnt -rn -o TARGET --target "$mp" | grep -Fx "$mp" || true)" ]] \
+    || die "$mp ya tiene algo montado: no se crea el pool $name encima."
+  files=$(find "$mp" -mindepth 1 ! -type d -print -quit)
+  [[ -z "$files" ]] || die "$mp tiene archivos (p. ej. $files): muévelos antes de crear el pool $name. No se ha tocado ningún disco."
+  if [[ -n "$(find "$mp" -mindepth 1 -print -quit)" ]]; then
+    act find "$mp" -mindepth 1 -depth -type d -empty -delete
+    (( OMVE_DRY_RUN )) || info "Quitadas las carpetas vacías que había en $mp"
+  fi
+}
+
+# @description Create a pool from the profile's "create" list (vdevs), with every safety check.
+# @arg $1 string Pool JSON from the profile.
+pool_create() {
+  local pool=$1 name mp vdevs wipe vdev type disk state args=() dirty=()
+  name=$(jq -r '.name' <<< "$pool"); mp=$(jq -r '.mountpoint // empty' <<< "$pool")
+  wipe=$(jq -r '.wipe // false' <<< "$pool")
+  vdevs=$(jq -c '.create // [] | .[]' <<< "$pool")
+  [[ -n "$vdevs" ]] || die "El pool $name no existe y el perfil no dice con qué discos crearlo (create:). Créalo en la web de OMV o descríbelo."
+  while IFS= read -r vdev; do
+    type=$(jq -r 'keys[0]' <<< "$vdev")
+    [[ "$type" =~ ^(mirror|raidz|raidz1|raidz2|raidz3|stripe)$ ]] || die "Tipo de vdev no válido en $name: $type"
+    [[ "$type" != "stripe" ]] && args+=("$type")
+    while IFS= read -r disk; do
+      state=$(disk_state "$disk") || die "El disco $disk del pool $name no existe en /dev/disk/by-id/"
+      case "$state" in
+        busy) die "El disco $disk está en uso (otro pool o montado). No se toca." ;;
+        data) dirty+=("$disk") ;;
+      esac
+      args+=("/dev/disk/by-id/$disk")
+    done < <(jq -r '.[keys[0]][]' <<< "$vdev")
+  done <<< "$vdevs"
+  [[ -z "$mp" ]] || mountpoint_ready "$mp" "$name"
+  if (( ${#dirty[@]} )); then
+    [[ "$wipe" == "true" ]] || die "Discos con datos para $name: ${dirty[*]}. Para borrarlos pon wipe: true en el pool del perfil."
+    (( OMVE_DRY_RUN )) && { warn "[prueba] Se borrarían: ${dirty[*]}"; }
+    if (( ! OMVE_DRY_RUN )); then
+      have_tty || die "Borrar discos requiere confirmarlo en una terminal"
+      warn "Se BORRARÁ todo el contenido de: ${dirty[*]}"
+      local answer; read -r -p "  Escribe el nombre del pool ($name) para confirmar: " answer < /dev/tty
+      [[ "$answer" == "$name" ]] || die "Confirmación incorrecta: no se ha tocado ningún disco."
+      for disk in "${dirty[@]}"; do act wipefs -a "/dev/disk/by-id/$disk"; done
+    fi
+  fi
+  act zpool create -o ashift=12 -O compression=lz4 -O atime=off -O xattr=sa -O acltype=posixacl \
+    ${mp:+-O mountpoint="$mp"} "$name" "${args[@]}"
+  (( OMVE_DRY_RUN )) || ok "Pool $name creado: ${args[*]}"
+}
+
+# @description Make sure every pool of the profile is there: checked, imported (unless
+#   `import: false`, to rebuild it from scratch) or created.
+storage_pools() {
+  local pool name
+  while IFS= read -r pool; do
+    name=$(jq -r '.name' <<< "$pool")
+    if pool_exists "$name"; then ok "Pool $name presente ($(zpool list -H -o health "$name"))"
+    elif pool_importable "$name" && [[ "$(jq -r '.import' <<< "$pool")" != "false" ]]; then
+      act zpool import "$name"; ok "Pool $name importado"
+    else
+      pool_create "$pool"
+    fi
+  done < <(cfg_json '.pools')
+}
+
+# @description Base properties for every pool and block cloning (asks: it cannot be undone).
+# @arg $1 string Pool name.
+pool_tune() {
+  local name=$1 k v cur kv
+  pool_exists "$name" || { (( OMVE_DRY_RUN )) && info "[prueba] ajustes y clonado de bloques en $name"; return 0; }
+  for kv in compression=lz4 atime=off xattr=sa acltype=posixacl; do
+    k=${kv%%=*}; v=${kv#*=}
+    cur=$(zfs get -H -o value "$k" "$name")
+    [[ "$cur" == "$v" || ( "$k" == acltype && "$cur" == posix ) ]] || act zfs set "$kv" "$name"
+  done
+  cur=$(zpool get -H -o value feature@block_cloning "$name" 2>/dev/null || echo unsupported)
+  if [[ "$cur" == "disabled" ]]; then
+    if ask "Activar el clonado de bloques en $name (mover entre datasets al instante; no se puede deshacer)?"; then
+      act zpool set feature@block_cloning=enabled "$name"
+    else warn "Clonado de bloques sin activar en $name: mover entre datasets copiará los datos"; fi
+  fi
+  ok "Pool $name: lz4, atime=off, xattr=sa, ACL POSIX, clonado de bloques $(zpool get -H -o value feature@block_cloning "$name" 2>/dev/null)"
+}
+
+# @description Create a dataset or update its properties; never over a folder that has data.
+# @arg $1 string Dataset JSON from the profile.
+dataset_ensure() {
+  local ds=$1 path props k v cur mp opts=()
+  path=$(jq -r '.path' <<< "$ds")
+  pool_exists "${path%%/*}" || { (( OMVE_DRY_RUN )) && { info "[prueba] dataset $path (pool aún no creado)"; return 0; }; die "No existe el pool de $path"; }
+  props=$(jq -c '.properties // {}' <<< "$ds")
+  if zfs list -H -o name "$path" >/dev/null 2>&1; then
+    while IFS=$'\t' read -r k v; do
+      cur=$(zfs get -H -o value "$k" "$path")
+      [[ "$cur" == "$v" ]] || act zfs set "$k=$v" "$path"
+    done < <(jq -r 'to_entries[] | [.key, (.value|tostring)] | @tsv' <<< "$props")
+    ok "Dataset $path presente"
+    return 0
+  fi
+  mp="$(zfs get -H -o value mountpoint "$(dirname "$path")")/$(basename "$path")"
+  if [[ -d "$mp" && -n "$(ls -A "$mp" 2>/dev/null)" ]] && ! mountpoint -q "$mp"; then
+    die "$mp ya es una carpeta con datos: no se crea el dataset $path encima. Migra esos datos a mano."
+  fi
+  while IFS=$'\t' read -r k v; do opts+=(-o "$k=$v"); done < <(jq -r 'to_entries[] | [.key, (.value|tostring)] | @tsv' <<< "$props")
+  act zfs create "${opts[@]}" "$path"
+  ok "Dataset $path creado$([[ "$props" == "{}" ]] || printf ' %s' "$props")"
+}
+
+# @description Folders, owner (user:group), mode and default ACL of a dataset, as the profile says.
+# @arg $1 string Dataset JSON from the profile.
+dataset_layout() {
+  local ds=$1 path mp user group mode acl f dir
+  path=$(jq -r '.path' <<< "$ds")
+  zfs list -H -o name "$path" >/dev/null 2>&1 || return 0
+  mp=$(zfs get -H -o value mountpoint "$path")
+  user=$(jq -r '.owner.user // "root"' <<< "$ds")
+  group=$(jq -r '.owner.group // "root"' <<< "$ds"); mode=$(jq -r '.owner.mode // "0755"' <<< "$ds")
+  acl=$(jq -r '.owner.acl // false' <<< "$ds")
+  local dirs=("$mp")
+  mapfile -t -O 1 dirs < <(jq -r --arg m "$mp" '.folders // [] | .[] | $m + "/" + .' <<< "$ds")
+  for dir in "${dirs[@]}"; do
+    [[ -d "$dir" ]] || act mkdir -p "$dir"
+    act chown "$user:$group" "$dir"
+    act chmod "$mode" "$dir"
+    if [[ "$acl" == "true" ]]; then
+      act setfacl -m "g:$group:rwx" -d -m "u::rwx,g::rwx,g:$group:rwx,o::---" "$dir"
+    fi
+  done
+  f=$(jq -r '.folders // [] | join(", ")' <<< "$ds")
+  ok "$mp: $user:$group $mode${f:+, carpetas: $f}$([[ $acl == true ]] && echo ', ACL heredada')"
+}
+
+# @description OMV mount entry uuid of a ZFS dataset (registered by Zfs.doDiscover).
+# @arg $1 string Dataset path.
+# @stdout The uuid, or nothing.
+mntent_uuid() {
+  omv-confdbadm read conf.system.filesystem.mountpoint | jq -r --arg n "$1" '.[] | select(.fsname == $n) | .uuid' | head -n 1
+}
+
+# @description Shared folder uuid by name.
+# @arg $1 string Shared folder name.
+# @stdout The uuid, or nothing.
+share_uuid() {
+  omv-confdbadm read conf.system.sharedfolder | jq -r --arg n "$1" '.[] | select(.name == $n) | .uuid' | head -n 1
+}
+
+# @description OMV shared folder on a dataset root, its privileges and its Samba share.
+# @arg $1 string Dataset JSON from the profile.
+dataset_share() {
+  local ds=$1 path name mnt uuid users u priv smb
+  name=$(jq -r '.share.name // empty' <<< "$ds"); [[ -n "$name" ]] || return 0
+  path=$(jq -r '.path' <<< "$ds")
+  if (( OMVE_DRY_RUN )); then info "[prueba] carpeta compartida '$name' en $path"; return 0; fi
+  uuid=$(share_uuid "$name")
+  if [[ -z "$uuid" ]]; then
+    mnt=$(mntent_uuid "$path")
+    [[ -n "$mnt" ]] || die "OMV no conoce el sistema de archivos $path (Zfs.doDiscover no lo registró)"
+    omv_rpc ShareMgmt set "$(jq -nc --arg u "$OMVE_NEW_UUID" --arg n "$name" --arg m "$mnt" \
+      '{uuid: $u, name: $n, reldirpath: "/", comment: "OMVE", mntentref: $m, mode: "775"}')" >/dev/null
+    uuid=$(share_uuid "$name")
+    ok "Carpeta compartida '$name' creada en $path"
+  else
+    ok "Carpeta compartida '$name' presente"
+  fi
+  users=$(jq -r '.share.samba // [] | .[]' <<< "$ds")
+  [[ -n "$users" ]] || return 0
+  priv=$(for u in $users; do jq -nc --arg n "$u" '{type: "user", name: $n, perms: 7}'; done | jq -sc .)
+  omv_rpc ShareMgmt setPrivileges "$(jq -nc --arg u "$uuid" --argjson p "$priv" '{uuid: $u, privileges: $p}')" >/dev/null
+  smb=$(omv-confdbadm read conf.service.smb.share | jq -r --arg s "$uuid" '.[] | select(.sharedfolderref == $s) | .uuid' | head -n 1)
+  if [[ -z "$smb" ]]; then
+    omv_rpc SMB setShare "$(jq -nc --arg u "$OMVE_NEW_UUID" --arg s "$uuid" '{uuid: $u, enable: true,
+      sharedfolderref: $s, comment: "OMVE", guest: "no", readonly: false, browseable: true,
+      recyclebin: false, recyclemaxsize: 0, recyclemaxage: 0, hidedotfiles: true, inheritacls: true,
+      inheritpermissions: false, easupport: false, storedosattributes: false, hostsallow: "",
+      hostsdeny: "", audit: false, timemachine: false, extraoptions: ""}')" >/dev/null
+    ok "Samba: recurso '$name' para $(paste -sd, <<< "$users") (lectura y escritura)"
+  else
+    ok "Samba: recurso '$name' presente ($(paste -sd, <<< "$users"))"
+  fi
+}
+
+# @description Turn Samba on (only when some dataset is shared over Samba).
+smb_enable() {
+  local s
+  [[ -n "$(jq -r '[.datasets // [] | .[] | .share.samba // [] | .[]] | .[0] // empty' <<< "$OMVE_CFG")" ]] || return 0
+  (( OMVE_DRY_RUN )) && { info "[prueba] activar Samba"; return 0; }
+  s=$(omv_rpc SMB getSettings)
+  if [[ "$(jq -r '.enable' <<< "$s")" != "true" ]]; then
+    omv_rpc SMB setSettings "$(jq -c '.enable = true' <<< "$s")" >/dev/null
+    ok "Samba activado"
+  else ok "Samba activo"; fi
+}
+
+# @description Block 3 entry point: pools, datasets, OMV shares and Samba from the profile.
+setup_storage() {
+  title "Bloque 3: almacenamiento$( (( OMVE_DRY_RUN )) && echo ' (modo prueba: no se cambia nada)')"
+  if [[ "$(cfg '.pools | length' 0)" == "0" ]]; then
+    ok "El perfil no describe pools: nada que hacer"
+    return 0
+  fi
+  storage_pools
+  local pool ds
+  while IFS= read -r pool; do pool_tune "$(jq -r '.name' <<< "$pool")"; done < <(cfg_json '.pools')
+  # Parents before children, whatever the order in the profile.
+  while IFS= read -r ds; do dataset_ensure "$ds"; done < <(cfg_json '.datasets | sort_by(.path | split("/") | length)')
+  while IFS= read -r ds; do dataset_layout "$ds"; done < <(cfg_json '.datasets | sort_by(.path | split("/") | length)')
+  if (( ! OMVE_DRY_RUN )); then
+    omv_rpc Zfs doDiscover '{"addMissing": true, "deleteStale": false}' >/dev/null
+    ok "OMV conoce todos los datasets (Zfs.doDiscover)"
+  fi
+  smb_enable
+  while IFS= read -r ds; do dataset_share "$ds"; done < <(cfg_json '.datasets')
+  (( OMVE_DRY_RUN )) || omv_apply
+}

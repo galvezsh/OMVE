@@ -1,0 +1,1018 @@
+<?php
+/**
+ * OMVE dashboard data: server, containers, virtual machines, storage and issues.
+ * Read methods plus three small settings (critical items, dismissed issues), all admin-only.
+ *
+ * Levels: ok (green), warn (yellow), bad (red), off (orange: stopped, not important),
+ * none (neutral). Only bad/warn items become issues; "off" never notifies.
+ */
+class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
+{
+    const STATS_CACHE = "/run/omve/docker-stats.jsonl";   // last `docker stats` (background)
+    const STATS_TTL = 3;          // seconds before a new reading is started
+    const CONF = "/etc/omve/dashboard.json";
+    const CRITICAL_LABEL = "omve.critical";
+    const SMART_FILE = "/var/lib/omve/smart.json";   // written by omve-smart every 30 min
+    const COLLECTD = "/var/lib/rrdcached/db/localhost";      // OMV's own statistics (collectd)
+    const RRD_SOCK = "unix:/run/rrdcached.sock";
+    const LANG_DIR = "/usr/share/openmediavault-omve/www/lang";   // one JSON per language
+    const LANG_FILE = "/etc/omve/language";   // server default (OMVE writes it from the profile)
+    const LANGS = ["es", "en", "pt", "fr", "de", "it"];
+
+    /** Language of the texts of this request (page: its own; mails and OMV cards: server default). */
+    private $lang = "en";
+    private $texts = [];
+
+    public function getName()
+    {
+        return "Omve";
+    }
+
+    public function initialize()
+    {
+        $this->registerMethod("getOverview");
+        $this->registerMethod("getAlerts");
+        $this->registerMethod("getServer");
+        $this->registerMethod("getContainers");
+        $this->registerMethod("getVms");
+        $this->registerMethod("getStorage");
+        $this->registerMethod("getDisks");
+        $this->registerMethod("getHistory");
+        $this->registerMethod("setCritical");
+        $this->registerMethod("dismissIssue");
+        $this->registerMethod("restoreIssues");
+    }
+
+    // ---- helpers -------------------------------------------------------------------------
+
+    /** Use the language asked by the page, else the server default, else English. */
+    private function useLang(?string $asked): void
+    {
+        $lang = in_array($asked, self::LANGS, true) ? $asked : trim(@file_get_contents(self::LANG_FILE) ?: "");
+        $this->lang = in_array($lang, self::LANGS, true) ? $lang : "en";
+        $this->texts = [];
+    }
+
+    /** Text in the current language ("{name}" replaced from $vars); English when missing. */
+    private function t(string $key, array $vars = []): string
+    {
+        if (!$this->texts) {
+            $en = json_decode(@file_get_contents(self::LANG_DIR . "/en.json") ?: "{}", true) ?: [];
+            $own = json_decode(@file_get_contents(self::LANG_DIR . "/{$this->lang}.json") ?: "{}", true) ?: [];
+            $this->texts = array_merge($en, $own);
+        }
+        $text = $this->texts[$key] ?? $key;
+        foreach ($vars as $k => $v) $text = str_replace("{" . $k . "}", strval($v), $text);
+        return $text;
+    }
+
+    /** ZFS state in words ("ONLINE" -> "correcto"). */
+    private function zstate(string $state): string
+    {
+        $t = $this->t("z_$state");
+        return ($t === "z_$state") ? strtolower($state) : $t;
+    }
+
+    /** Run a command (each argument escaped) and return its output lines; [] on failure. */
+    private function run(array $argv): array
+    {
+        $cmd = new \OMV\System\Process(implode(" ", array_map("escapeshellarg", $argv)));
+        $cmd->setQuiet(true);
+        $output = [];
+        $exitStatus = 0;
+        $cmd->execute($output, $exitStatus);
+        return ($exitStatus === 0) ? $output : [];
+    }
+
+    /** OMVE dashboard settings: critical items and dismissed issue ids. */
+    private function loadConf(): array
+    {
+        $c = json_decode(@file_get_contents(self::CONF) ?: "{}", true) ?: [];
+        // critical.<kind> = {name: true|false}: the user's choice, overriding compose labels.
+        $norm = function ($v) {
+            if (!is_array($v)) return [];
+            return array_is_list($v) ? array_fill_keys($v, true) : array_map("boolval", $v);
+        };
+        return [
+            "critical" => ["container" => $norm($c["critical"]["container"] ?? []), "vm" => $norm($c["critical"]["vm"] ?? [])],
+            "dismissed" => $c["dismissed"] ?? [],
+        ];
+    }
+
+    /** Write the settings atomically. */
+    private function saveConf(array $c): void
+    {
+        @mkdir(dirname(self::CONF), 0755, true);
+        $tmp = self::CONF . ".tmp";
+        foreach (["container", "vm"] as $k) $c["critical"][$k] = (object) $c["critical"][$k];
+        file_put_contents($tmp, json_encode($c, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) . "\n");
+        rename($tmp, self::CONF);
+    }
+
+    /** Traffic-light level for a percentage (storage: yellow / red only). */
+    private function pctLevel(float $pct, float $warn = 70, float $bad = 90): string
+    {
+        return ($pct >= $bad) ? "bad" : (($pct >= $warn) ? "warn" : "ok");
+    }
+
+    /** Four-step level for live metrics: green, yellow, orange ("high"), red. */
+    private function meterLevel(?float $v, float $yellow, float $orange, float $red): string
+    {
+        if ($v === null) return "none";
+        return ($v >= $red) ? "bad" : (($v >= $orange) ? "high" : (($v >= $yellow) ? "warn" : "ok"));
+    }
+
+    /** The more serious of two levels. */
+    private function worst(string $a, string $b): string
+    {
+        $order = ["idle", "none", "ok", "warn", "high", "bad"];
+        return $order[max(array_search($a, $order), array_search($b, $order))];
+    }
+
+    /**
+     * Every GPU, sorted by PCI address, as [pci, busy %|null, temp °C|null, integrated, vm]:
+     * AMD (amdgpu gpu_busy_percent + hwmon; integrated = its hwmon has the APU-only "vddnb"
+     * voltage), NVIDIA (nvidia-smi, always dedicated) and display devices bound to vfio-pci
+     * (passed through to a VM: the host can no longer read them). Intel and virtual GPUs expose
+     * no simple usage counter, so they are left out.
+     */
+    private function gpus(): array
+    {
+        $list = [];
+        foreach (glob("/sys/class/drm/card[0-9]*/device/gpu_busy_percent") ?: [] as $f) {
+            $dev = dirname($f);
+            $temp = null;
+            $integrated = false;
+            foreach (glob("$dev/hwmon/hwmon*") ?: [] as $h) {
+                if (is_file("$h/temp1_input")) $temp = intval(@file_get_contents("$h/temp1_input")) / 1000;
+                if (trim(@file_get_contents("$h/in1_label") ?: "") === "vddnb") $integrated = true;
+            }
+            $list[basename(realpath($dev) ?: $dev)] = [floatval(trim(@file_get_contents($f) ?: "0")), $temp, $integrated, false];
+        }
+        foreach ($this->run(["nvidia-smi", "--query-gpu=pci.bus_id,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"]) as $l) {
+            $f = array_map("trim", explode(",", $l));
+            if (!is_numeric($f[1] ?? null)) continue;
+            $list[strtolower(substr($f[0], -12))] = [floatval($f[1]), is_numeric($f[2] ?? null) ? floatval($f[2]) : null, false, false];
+        }
+        foreach (glob("/sys/bus/pci/devices/*") ?: [] as $d) {
+            if (!str_starts_with(trim(@file_get_contents("$d/class") ?: ""), "0x03")) continue;
+            if (basename(@readlink("$d/driver") ?: "") === "vfio-pci") $list[basename($d)] = [null, null, false, true];
+        }
+        ksort($list);
+        return array_map(fn($k, $v) => array_merge([$k], $v), array_keys($list), array_values($list));
+    }
+
+    /**
+     * Network traffic in bytes/s since the previous call, as [upload, download]. Same interfaces
+     * as the history chart (the ones OMV's collectd records, without lo); 0.25 s sample at first.
+     */
+    private function netRate(): array
+    {
+        $ifs = array_map(fn($d) => substr(basename($d), 10), glob(self::COLLECTD . "/interface-*", GLOB_ONLYDIR) ?: []);
+        $ifs = array_values(array_diff($ifs, ["lo"]));
+        $read = function () use ($ifs): array {
+            $tx = $rx = 0.0;
+            foreach (array_slice(@file("/proc/net/dev", FILE_IGNORE_NEW_LINES) ?: [], 2) as $l) {
+                [$name, $data] = array_map("trim", explode(":", $l, 2) + [1 => ""]);
+                $known = $ifs ? in_array($name, $ifs, true) : !preg_match('/^(lo|docker|veth|br-|virbr|vnet)/', $name);
+                if (!$known) continue;
+                $f = preg_split('/\s+/', $data);
+                $rx += floatval($f[0] ?? 0);
+                $tx += floatval($f[8] ?? 0);
+            }
+            return [$tx, $rx, microtime(true)];
+        };
+        $file = "/run/omve/net.sample";
+        $prev = json_decode(@file_get_contents($file) ?: "null", true);
+        if (!is_array($prev) || (microtime(true) - floatval($prev[2] ?? 0)) > 60) {
+            $prev = $read();
+            usleep(250000);
+        }
+        $now = $read();
+        @mkdir(dirname($file), 0700, true);
+        @file_put_contents($file, json_encode($now));
+        $dt = $now[2] - $prev[2];
+        if ($dt <= 0) return [0.0, 0.0];
+        return [max(0, ($now[0] - $prev[0]) / $dt), max(0, ($now[1] - $prev[1]) / $dt)];
+    }
+
+    /** Bytes per second in short words, decimal comma outside English: "850 B/s", "1,2 MB/s". */
+    private function rate(float $v): string
+    {
+        $u = ["B/s", "KB/s", "MB/s", "GB/s"];
+        $i = 0;
+        while ($v >= 1000 && $i < count($u) - 1) {
+            $v /= 1000;
+            $i++;
+        }
+        $txt = $i ? sprintf("%.1f", $v) : sprintf("%d", round($v));
+        return (($this->lang === "en") ? $txt : str_replace(".", ",", $txt)) . " " . $u[$i];
+    }
+
+    /** Bytes to "1.92 GiB". */
+    private function bytes(float $b): string
+    {
+        $units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+        $i = 0;
+        while ($b >= 1024 && $i < count($units) - 1) {
+            $b /= 1024;
+            $i++;
+        }
+        return ($i === 0) ? sprintf("%d %s", $b, $units[$i]) : sprintf("%.2f %s", $b, $units[$i]);
+    }
+
+    /** Seconds to "3 d 4 h" / "5 h 12 min" / "8 min". */
+    private function duration(int $s): string
+    {
+        $d = intdiv($s, 86400);
+        $h = intdiv($s % 86400, 3600);
+        $m = intdiv($s % 3600, 60);
+        if ($d > 0) return sprintf("%d d %d h", $d, $h);
+        if ($h > 0) return sprintf("%d h %d min", $h, $m);
+        return sprintf("%d min", $m);
+    }
+
+    /** Highest CPU temperature in °C from hwmon (k10temp, zenpower, coretemp), or null. */
+    private function cpuTemperature(): ?float
+    {
+        $best = null;
+        foreach (glob("/sys/class/hwmon/hwmon*") as $dir) {
+            $name = trim(@file_get_contents("$dir/name") ?: "");
+            if (!in_array($name, ["k10temp", "zenpower", "coretemp", "cpu_thermal"])) continue;
+            foreach (glob("$dir/temp*_input") as $f) {
+                $t = intval(@file_get_contents($f)) / 1000;
+                if ($t > 0 && ($best === null || $t > $best)) $best = $t;
+            }
+        }
+        return $best;
+    }
+
+    /** ZRAM swap: [used bytes, size bytes, bytes in RAM, ratio] or null. */
+    private function zram(): ?array
+    {
+        $lines = @file("/proc/swaps", FILE_IGNORE_NEW_LINES) ?: [];
+        foreach (array_slice($lines, 1) as $l) {
+            $f = preg_split('/\s+/', trim($l));
+            if (!str_starts_with($f[0], "/dev/zram")) continue;
+            $mm = preg_split('/\s+/', trim(@file_get_contents("/sys/block/" . basename($f[0]) . "/mm_stat") ?: ""));
+            $orig = floatval($mm[0] ?? 0);
+            $inRam = floatval($mm[2] ?? 0);
+            return [floatval($f[3]) * 1024, floatval($f[2]) * 1024, $inRam,
+                ($orig >= 16777216 && $inRam > 0) ? $orig / $inRam : null];
+        }
+        return null;
+    }
+
+    /** CPU busy % since the last call ([total, idle] jiffies kept in /run); 0.25 s sample at first. */
+    private function cpuBusy(): float
+    {
+        $read = function (): array {
+            $f = preg_split('/\s+/', trim(strtok(@file_get_contents("/proc/stat") ?: "cpu 0 0 0 0", "\n")));
+            $v = array_map("floatval", array_slice($f, 1));
+            return [array_sum($v), ($v[3] ?? 0) + ($v[4] ?? 0)];   // idle + iowait
+        };
+        $file = "/run/omve/cpu.sample";
+        $prev = json_decode(@file_get_contents($file) ?: "null", true);
+        if (!is_array($prev) || (time() - intval($prev[2] ?? 0)) > 60) {
+            $a = $read();
+            usleep(250000);
+            $prev = [$a[0], $a[1], time()];
+        }
+        $now = $read();
+        @mkdir(dirname($file), 0700, true);
+        @file_put_contents($file, json_encode([$now[0], $now[1], time()]));
+        $dt = $now[0] - $prev[0];
+        return ($dt > 0) ? max(0, min(100, 100 * (1 - ($now[1] - $prev[1]) / $dt))) : 0.0;
+    }
+
+    /**
+     * What the page needs from OMV's System.getInformation, without its 1 s CPU sample: the CPU
+     * use is measured since the previous refresh instead (cpuBusy).
+     */
+    private function sysInfo(): array
+    {
+        $prd = new \OMV\ProductInfo();
+        $mem = \OMV\System\System::getMemoryStats();
+        try {
+            $updates = count(\OMV\System\System::getAptUpgradeList());
+        } catch (\Exception $e) {
+            $updates = 0;
+        }
+        $u = posix_uname();
+        return [
+            "hostname" => gethostname(),
+            "version" => sprintf("%s (%s)", $prd->getVersion(), $prd->getVersionName()),
+            "kernel" => sprintf("%s %s", $u["sysname"], $u["release"]),
+            "cpuUtilization" => $this->cpuBusy(),
+            "memTotal" => $mem["mem"]["total"], "memUsed" => $mem["mem"]["used"],
+            "availablePkgUpdates" => $updates,
+            "rebootRequired" => file_exists("/run/reboot-required"),
+        ];
+    }
+
+    /** ZFS ARC: [size bytes, max bytes] or null without ZFS. */
+    private function arc(): ?array
+    {
+        $size = $max = null;
+        foreach (@file("/proc/spl/kstat/zfs/arcstats", FILE_IGNORE_NEW_LINES) ?: [] as $l) {
+            $f = preg_split('/\s+/', trim($l));
+            if (($f[0] ?? "") === "size") $size = floatval($f[2]);
+            if (($f[0] ?? "") === "c_max") $max = floatval($f[2]);
+        }
+        return ($size === null) ? null : [$size, $max ?? 0];
+    }
+
+    // ---- disks: ZFS pool detail + SMART ----------------------------------------------------
+
+    /** Pools as `zpool status -j` gives them (ZFS >= 2.3), keyed by name; [] if unavailable. */
+    private function zpoolStatus(): array
+    {
+        $j = json_decode(implode("\n", $this->run(["zpool", "status", "-j", "--json-int", "-P"])), true);
+        return $j["pools"] ?? [];
+    }
+
+    /** Last SMART readings by disk id (omve-smart): ["time" => ts, "disks" => [...]]. */
+    private function smartData(): array
+    {
+        $j = json_decode(@file_get_contents(self::SMART_FILE) ?: "{}", true) ?: [];
+        return ["time" => intval($j["time"] ?? 0), "disks" => $j["disks"] ?? []];
+    }
+
+    /** "ata-WDC_X-part1" or "/dev/disk/by-id/ata-WDC_X-part1" -> "ata-WDC_X" (whole disk). */
+    private function wholeDisk(string $path): string
+    {
+        return preg_replace('/-part\d+$/', "", basename($path));
+    }
+
+    /** /dev/sdb1 -> /dev/sdb, /dev/nvme0n1p2 -> /dev/nvme0n1 (the disk behind a partition). */
+    private function parentDev(string $dev): string
+    {
+        if (preg_match('#^(/dev/nvme\d+n\d+)p\d+$#', $dev, $m)) return $m[1];
+        if (preg_match('#^(/dev/[a-z]+)\d+$#', $dev, $m)) return $m[1];
+        return $dev;
+    }
+
+    /** SMART record for a pool member (by its by-id name, else by its /dev name), or null. */
+    private function smartFor(string $path, array $smart): ?array
+    {
+        $id = $this->wholeDisk($path);
+        if (isset($smart[$id])) return $smart[$id];
+        $dev = $this->parentDev(realpath($path) ?: $path);
+        foreach ($smart as $d) if (($d["dev"] ?? "") === $dev) return $d;
+        return null;
+    }
+
+    /**
+     * A disk's SMART health in plain words: [level, notes]. Each note: code (stable, for the
+     * issue id), level (bad/warn, or none = shown only), text. Counters that are normal on old
+     * disks (reallocated sectors, cable errors) only warn when they grow.
+     */
+    private function diskAssess(array $d): array
+    {
+        $notes = [];
+        $note = function (string $code, string $level, string $text) use (&$notes) {
+            $notes[] = ["code" => $code, "level" => $level, "text" => $text];
+        };
+        if (empty($d["smart"])) return ["none", $notes];
+        if (($d["passed"] ?? null) === false) $note("failing", "bad", $this->t("n_failing"));
+        if (($d["pending"] ?? 0) > 0) $note("pending", "bad", $this->t("n_pending", ["n" => $d["pending"]]));
+        if (($d["uncorrectable"] ?? 0) > 0) $note("uncorrectable", "bad", $this->t("n_uncorrectable", ["n" => $d["uncorrectable"]]));
+        $r = $d["realloc"] ?? null;
+        $rb = $d["realloc_base"] ?? $r;
+        if ($r !== null && $r > $rb) $note("realloc", "warn", $this->t("n_realloc", ["a" => $rb, "b" => $r]));
+        elseif ($r > 0) $note("realloc-old", "none", $this->t("n_realloc_old", ["n" => $r]));
+        $c = $d["crc"] ?? null;
+        $cb = $d["crc_base"] ?? $c;
+        if ($c !== null && $c > $cb) $note("crc", "warn", $this->t("n_crc", ["a" => $cb, "b" => $c]));
+        $t = $d["temp"] ?? null;
+        if ($t !== null) {
+            [$w, $b] = empty($d["rotational"]) ? [65, 75] : [50, 55];
+            if ($t >= $b) $note("temp", "bad", $this->t("n_temp_bad", ["t" => $t]));
+            elseif ($t >= $w) $note("temp", "warn", $this->t("n_temp_warn", ["t" => $t]));
+        }
+        $n = $d["nvme"] ?? null;
+        if ($n) {
+            if (($n["critical_warning"] ?? 0) > 0) $note("nvme-critical", "bad", $this->t("n_nvme_critical", ["c" => $n["critical_warning"]]));
+            if (isset($n["spare"], $n["spare_threshold"]) && $n["spare"] < $n["spare_threshold"]) $note("nvme-spare", "bad", $this->t("n_nvme_spare", ["p" => $n["spare"]]));
+            $u = $n["percentage_used"] ?? 0;
+            if ($u >= 100) $note("nvme-wear", "bad", $this->t("n_nvme_worn", ["p" => $u]));
+            elseif ($u >= 90) $note("nvme-wear", "warn", $this->t("n_nvme_wear", ["p" => $u]));
+            if (($n["media_errors"] ?? 0) > 0) $note("nvme-media", "warn", $this->t("n_nvme_media", ["n" => $n["media_errors"]]));
+        }
+        $level = "ok";
+        foreach ($notes as $x) if ($x["level"] !== "none") $level = $this->worst($level, $x["level"]);
+        return [$level, $notes];
+    }
+
+    /** One disk for the page: identity, SMART values, level and notes. */
+    private function diskInfo(array $d, int $now): array
+    {
+        [$level, $notes] = $this->diskAssess($d);
+        $type = !empty($d["usb"]) ? "USB" : (!empty($d["nvme"]) ? "NVMe" : (empty($d["rotational"]) ? "SSD" : "HDD"));
+        return [
+            "id" => $d["id"] ?? "", "name" => preg_replace('/^(ata|nvme|scsi|usb)-/', "", strval($d["id"] ?? "")),
+            "dev" => $d["dev"] ?? "", "model" => $d["model"] ?? "", "serial" => $d["serial"] ?? "",
+            "size" => isset($d["size"]) ? $this->bytes(floatval($d["size"])) : "—", "type" => $type,
+            "smart" => $d["smart"] ?? null, "asleep" => !empty($d["asleep"]), "passed" => $d["passed"] ?? null,
+            "temp" => $d["temp"] ?? null, "hours" => $d["hours"] ?? null,
+            "realloc" => $d["realloc"] ?? null, "pending" => $d["pending"] ?? null,
+            "uncorrectable" => $d["uncorrectable"] ?? null, "crc" => $d["crc"] ?? null,
+            "wear" => $d["nvme"]["percentage_used"] ?? null,
+            "checked" => isset($d["checked"]) ? $this->duration(max(0, $now - intval($d["checked"]))) : null,
+            "level" => $level, "notes" => $notes,
+        ];
+    }
+
+    /** Flatten a vdev tree into rows: groups (mirror-0, raidz1-0...) and their disks. */
+    private function vdevRows(array $vdev, int $depth, array $smart, int $now, array &$rows): void
+    {
+        foreach ($vdev["vdevs"] ?? [] as $v) {
+            $isDisk = ($v["vdev_type"] ?? "") === "disk" || ($v["vdev_type"] ?? "") === "file";
+            $state = strval($v["state"] ?? "");
+            $errs = intval($v["read_errors"] ?? 0) + intval($v["write_errors"] ?? 0) + intval($v["checksum_errors"] ?? 0);
+            $level = ($state !== "ONLINE") ? "bad" : ($errs > 0 ? "warn" : "ok");
+            $sd = $isDisk ? $this->smartFor(strval($v["path"] ?? $v["name"] ?? ""), $smart) : null;
+            $rows[] = [
+                "kind" => $isDisk ? "disk" : "group", "depth" => $depth,
+                "name" => $isDisk ? preg_replace('/^(ata|nvme|scsi|usb)-/', "", $this->wholeDisk(strval($v["name"] ?? ""))) : strval($v["name"] ?? ""),
+                "path" => $isDisk ? $this->wholeDisk(strval($v["path"] ?? $v["name"] ?? "")) : "",
+                "state" => $state, "stateText" => $this->zstate($state), "level" => $level,
+                "read" => intval($v["read_errors"] ?? 0), "write" => intval($v["write_errors"] ?? 0),
+                "cksum" => intval($v["checksum_errors"] ?? 0), "class" => strval($v["class"] ?? "normal"),
+                "disk" => $sd ? $this->diskInfo($sd, $now) : null,
+            ];
+            if (!$isDisk) $this->vdevRows($v, $depth + 1, $smart, $now, $rows);
+        }
+    }
+
+    /** Last scrub / resilver in plain words: [text, level]. */
+    private function scanText(?array $s, int $now): array
+    {
+        if (!$s) return [$this->t("scan_never"), "none"];
+        $resilver = ($s["function"] ?? "") === "RESILVER";
+        $what = $this->t($resilver ? "scan_resilver" : "scan_scrub");
+        if (($s["state"] ?? "") === "SCANNING") {
+            $tot = floatval($s["to_examine"] ?? 0);
+            $pct = $tot > 0 ? floor(floatval($s["examined"] ?? 0) * 100 / $tot) : 0;
+            return [$this->t("scan_running", ["what" => $what, "pct" => $pct]), $resilver ? "warn" : "none"];
+        }
+        $ago = $this->duration(max(0, $now - intval($s["end_time"] ?? $now)));
+        $errs = intval($s["errors"] ?? 0);
+        if (($s["state"] ?? "") === "CANCELED") return [$this->t("scan_canceled", ["what" => $what, "ago" => $ago]), "warn"];
+        if ($errs > 0) return [$this->t("scan_errors", ["what" => $what, "ago" => $ago, "n" => $errs]), "warn"];
+        $old = ($now - intval($s["end_time"] ?? $now)) > 45 * 86400;
+        return [$this->t("scan_ok", ["what" => $what, "ago" => $ago]), $old ? "warn" : "ok"];
+    }
+
+    /** Pools in detail and every disk with its SMART health (the "Discos" view). */
+    public function getDisks($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        if (!empty($params)) $this->validateMethodParams($params, "rpc.omve.lang");
+        $this->useLang($params["lang"] ?? null);
+        $now = time();
+        $sm = $this->smartData();
+        $usage = [];
+        foreach ($this->run(["zpool", "list", "-Hp", "-o", "name,alloc,size"]) as $l) {
+            [$n, $a, $z] = preg_split('/\t/', $l);
+            $usage[$n] = [floatval($a), floatval($z)];
+        }
+        $pools = [];
+        $inPool = [];
+        foreach ($this->zpoolStatus() as $name => $p) {
+            $rows = [];
+            $this->vdevRows($p["vdevs"][$name] ?? [], 0, $sm["disks"], $now, $rows);
+            foreach ($rows as $r) if ($r["disk"]) $inPool[$r["disk"]["id"]] = true;
+            [$a, $z] = $usage[$name] ?? [0, 0];
+            [$scan, $scanLevel] = $this->scanText($p["scan_stats"] ?? null, $now);
+            $state = strval($p["state"] ?? "");
+            $pools[] = [
+                "name" => $name, "state" => $state, "stateText" => $this->zstate($state),
+                "level" => ($state !== "ONLINE") ? "bad" : "ok",
+                "used" => $this->bytes($a), "size" => $this->bytes($z), "pct" => $z > 0 ? intval(round($a * 100 / $z)) : 0,
+                "dataErrors" => intval($p["error_count"] ?? 0), "scan" => $scan, "scanLevel" => $scanLevel,
+                "status" => trim(preg_replace('/\s+/', " ", strval($p["status"] ?? ""))),
+                "action" => trim(preg_replace('/\s+/', " ", strval($p["action"] ?? ""))),
+                "rows" => $rows,
+            ];
+        }
+        $others = [];
+        foreach ($sm["disks"] as $id => $d) if (!isset($inPool[$id])) $others[] = $this->diskInfo($d, $now);
+        return [
+            "pools" => $pools, "others" => $others,
+            "smartAge" => $sm["time"] ? $this->duration(max(0, $now - $sm["time"])) : null,
+        ];
+    }
+
+    /** Pool and disk issues (detail of ZFS states and SMART) for the issue list. */
+    private function diskIssues(callable $add): void
+    {
+        $now = time();
+        $sm = $this->smartData();
+        $seen = [];
+        foreach ($this->zpoolStatus() as $name => $p) {
+            $rows = [];
+            $this->vdevRows($p["vdevs"][$name] ?? [], 0, $sm["disks"], $now, $rows);
+            $state = strval($p["state"] ?? "");
+            $broken = array_filter($rows, fn($r) => $r["kind"] === "disk" && $r["state"] !== "ONLINE");
+            if ($state !== "ONLINE") {
+                $who = implode(", ", array_map(fn($r) => "{$r['name']} ({$r['stateText']})", $broken));
+                $who = $who ? ": $who" : "";
+                $txt = ($state === "DEGRADED")
+                    ? $this->t("i_pool_degraded", ["pool" => $name, "who" => $who])
+                    : $this->t("i_pool_state", ["pool" => $name, "state" => $this->zstate($state), "who" => $who]);
+                $add("pool:$name:health", "bad", $txt);
+            }
+            foreach ($rows as $r) {
+                if ($r["kind"] !== "disk" || $r["state"] !== "ONLINE") continue;
+                if ($r["read"] + $r["write"] + $r["cksum"] > 0) {
+                    $add("pool:$name:errors:{$r['path']}", "warn", $this->t("i_pool_errors", ["pool" => $name,
+                        "disk" => $r["name"], "r" => $r["read"], "w" => $r["write"], "c" => $r["cksum"]]));
+                }
+            }
+            if (intval($p["error_count"] ?? 0) > 0) $add("pool:$name:data", "bad", $this->t("i_pool_data", ["pool" => $name]));
+            [$scan, $lvl] = $this->scanText($p["scan_stats"] ?? null, $now);
+            if ($lvl === "warn") $add("pool:$name:scan", "warn", $this->t("i_pool_scan", ["pool" => $name, "scan" => $scan]));
+            foreach ($rows as $r) {
+                if (!$r["disk"]) continue;
+                $seen[$r["disk"]["id"]] = true;
+                foreach ($r["disk"]["notes"] as $n) {
+                    if ($n["level"] !== "none") $add("smart:{$r['disk']['id']}:{$n['code']}", $n["level"], $this->t("i_disk_pool", ["disk" => $r["name"], "pool" => $name, "text" => $n["text"]]));
+                }
+            }
+        }
+        foreach ($sm["disks"] as $id => $d) {
+            if (isset($seen[$id])) continue;
+            [, $notes] = $this->diskAssess($d);
+            $short = preg_replace('/^(ata|nvme|scsi|usb)-/', "", $id);
+            foreach ($notes as $n) {
+                if ($n["level"] !== "none") $add("smart:$id:{$n['code']}", $n["level"], $this->t("i_disk", ["disk" => $short, "text" => $n["text"]]));
+            }
+        }
+    }
+
+    // ---- history: CPU and network (OMV's own collectd statistics) -----------------------------
+
+    /** `rrdtool xport` as [[timestamp, value|null], ...] (at most $rows points). */
+    private function xport(array $defs, string $what, int $secs, int $rows = 360): array
+    {
+        $argv = array_merge(["rrdtool", "xport", "--json", "--daemon", self::RRD_SOCK, "--start", "-$secs",
+            "--end", "now", "--maxrows", strval($rows)], $defs, ["XPORT:$what"]);
+        $j = json_decode(implode("\n", $this->run($argv)), true);
+        if (!$j || !isset($j["meta"], $j["data"])) return [];
+        $t = intval($j["meta"]["start"]);
+        $step = max(1, intval($j["meta"]["step"]));
+        $out = [];
+        foreach ($j["data"] as $row) {
+            $v = $row[0] ?? null;
+            $out[] = [$t, is_numeric($v) ? round(floatval($v), 1) : null];
+            $t += $step;
+        }
+        return $out;
+    }
+
+    /** CPU use in % of the whole CPU (all threads), from collectd's per-thread idle and wait. */
+    private function cpuHistory(int $secs): array
+    {
+        $dirs = glob(self::COLLECTD . "/cpu-[0-9]*", GLOB_ONLYDIR) ?: [];
+        if (!$dirs) return [];
+        $defs = [];
+        $sum = [];
+        foreach ($dirs as $i => $d) {
+            $defs[] = "DEF:i$i=$d/cpu-idle.rrd:value:AVERAGE";
+            $defs[] = "DEF:w$i=$d/cpu-wait.rrd:value:AVERAGE";
+            $sum[] = "i$i,w$i,+";
+        }
+        // busy = 100 - (idle + wait) per thread, averaged over the threads, kept within 0..100.
+        $rpn = implode(",", $sum) . str_repeat(",+", count($dirs) - 1) . "," . count($dirs) . ",/";
+        $defs[] = "CDEF:busy=100,$rpn,-,0,MAX,100,MIN";
+        return $this->xport($defs, "busy", $secs);
+    }
+
+    /**
+     * Network traffic of the server's interfaces (as OMV's collectd records them, without "lo"):
+     * [[time, sent bytes/s, received bytes/s], ...].
+     */
+    private function netHistory(int $secs): array
+    {
+        $dirs = array_values(array_filter(glob(self::COLLECTD . "/interface-*", GLOB_ONLYDIR) ?: [],
+            fn($d) => basename($d) !== "interface-lo" && is_file("$d/if_octets.rrd")));
+        if (!$dirs) return [];
+        $defs = [];
+        $tx = [];
+        $rx = [];
+        foreach ($dirs as $i => $d) {
+            $defs[] = "DEF:t$i=$d/if_octets.rrd:tx:AVERAGE";
+            $defs[] = "DEF:r$i=$d/if_octets.rrd:rx:AVERAGE";
+            $tx[] = "t$i";
+            $rx[] = "r$i";
+        }
+        $sum = fn(array $v) => implode(",", $v) . str_repeat(",+", count($v) - 1);
+        $defs[] = "CDEF:tx=" . $sum($tx);
+        $defs[] = "CDEF:rx=" . $sum($rx);
+        $argv = array_merge(["rrdtool", "xport", "--json", "--daemon", self::RRD_SOCK, "--start", "-$secs",
+            "--end", "now", "--maxrows", "360"], $defs, ["XPORT:tx", "XPORT:rx"]);
+        $j = json_decode(implode("\n", $this->run($argv)), true);
+        if (!$j || !isset($j["meta"], $j["data"])) return [];
+        $t = intval($j["meta"]["start"]);
+        $step = max(1, intval($j["meta"]["step"]));
+        $out = [];
+        foreach ($j["data"] as $row) {
+            $out[] = [$t, is_numeric($row[0] ?? null) ? round(floatval($row[0])) : null,
+                is_numeric($row[1] ?? null) ? round(floatval($row[1])) : null];
+            $t += $step;
+        }
+        return $out;
+    }
+
+    /** Charts for the page: CPU use and network traffic over 1 h, 24 h or 7 days. */
+    public function getHistory($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $this->validateMethodParams($params, "rpc.omve.gethistory");
+        $secs = ["1h" => 3600, "24h" => 86400, "7d" => 604800][$params["range"]];
+        return ["range" => $params["range"], "cpu" => $this->cpuHistory($secs), "net" => $this->netHistory($secs)];
+    }
+
+    // ---- data ----------------------------------------------------------------------------
+
+    /** Everything the OMVE page needs, in one call. */
+    public function getOverview($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        if (!empty($params)) $this->validateMethodParams($params, "rpc.omve.lang");
+        $this->useLang($params["lang"] ?? null);
+        $info = $this->sysInfo();
+        $containers = $this->getContainers([], $context);
+        $vms = $this->getVms([], $context);
+        $storage = $this->getStorage([], $context);
+        [$issues, $hidden] = $this->issues($info, $containers, $vms, $storage, true);
+        return [
+            "hostname" => strval($info["hostname"] ?? gethostname()),
+            "time" => time(),
+            "issues" => $issues,
+            "hidden" => $hidden,
+            "server" => $this->serverTiles($info, $issues),
+            "containers" => $containers,
+            "vms" => $vms,
+            "storage" => $storage,
+            // Who is logged in, as OMV's own login returns it: the page hands it to the OMV tabs
+            // it opens (OMV's web UI keeps it per browser tab). Only admins reach this method.
+            "session" => [
+                "username" => strval($context["username"] ?? ""),
+                "permissions" => ["role" => "admin"],
+            ],
+        ];
+    }
+
+    /** Red issues only (dismissal never hides them), for the e-mail alerts. */
+    public function getAlerts($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $this->useLang(null);
+        $info = $this->sysInfo();
+        [$issues] = $this->issues($info, $this->getContainers([], $context), $this->getVms([], $context),
+            $this->getStorage([], $context), false);
+        return [
+            "hostname" => strval($info["hostname"] ?? gethostname()),
+            "issues" => array_values(array_filter($issues, fn($i) => $i["level"] === "bad")),
+        ];
+    }
+
+    /** Tiles for the "SpyTower · Estado" card of the OMV dashboard. */
+    public function getServer($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $this->useLang(null);
+        $info = $this->sysInfo();
+        [$issues] = $this->issues($info, $this->getContainers([], $context), $this->getVms([], $context),
+            $this->getStorage([], $context), false);
+        $tiles = $this->serverTiles($info, $issues);
+        // On the OMV dashboard the "Estado" tile opens SpyTower in a new tab (OMV's externalRedirect).
+        foreach ($tiles as &$t) {
+            if ($t["id"] === "state") $t["url"] = "/externalRedirect/%2Fspytower%2F";
+        }
+        unset($t);
+        return $tiles;
+    }
+
+    /**
+     * Issues in plain words, red first: [visible issues, number hidden by the user].
+     * Each issue: id (stable while the problem lasts), level, text. With $prune, dismissals of
+     * problems that are gone are forgotten, so a problem that comes back shows up again.
+     */
+    private function issues(array $info, array $containers, array $vms, array $storage, bool $prune): array
+    {
+        $all = [];
+        $add = function (string $id, string $level, string $text, string $url = "", string $linkText = "") use (&$all) {
+            $all[] = ["id" => $id, "level" => $level, "text" => $text, "url" => $url, "linkText" => $linkText];
+        };
+        foreach ($containers as $c) {
+            $n = $c["name"];
+            if ($c["state"] === "running" && $c["health"] === "unhealthy") {
+                $add("container:$n:unhealthy", "bad", $this->t("i_c_unhealthy", ["n" => $n]));
+            } elseif ($c["state"] === "restarting") {
+                $add("container:$n:restarting", "bad", $this->t("i_c_restarting", ["n" => $n]));
+            } elseif ($c["state"] !== "running" && $c["critical"]) {
+                $add("container:$n:down", "bad", $this->t("i_c_down", ["n" => $n]));
+            } elseif ($c["state"] === "running" && $c["health"] === "starting") {
+                $add("container:$n:starting", "warn", $this->t("i_c_starting", ["n" => $n]));
+            }
+        }
+        $vmState = ["shut off" => $this->t("vm_shutoff"), "paused" => $this->t("vm_paused"), "crashed" => $this->t("vm_crashed")];
+        foreach ($vms as $v) {
+            $n = $v["name"];
+            $st = $vmState[$v["state"]] ?? $v["state"];
+            if ($v["state"] === "crashed") $add("vm:$n:crashed", "bad", $this->t("i_vm_crashed", ["n" => $n]));
+            elseif ($v["state"] !== "running" && $v["critical"]) $add("vm:$n:down", "bad", $this->t("i_vm_down", ["n" => $n, "state" => $st]));
+        }
+        // Pools: state, disk errors, scrub and SMART (detail in diskIssues); here only the space.
+        $this->diskIssues($add);
+        foreach ($storage as $d) {
+            $n = $d["name"];
+            if ($n !== "Root" && $d["health"] !== "ONLINE") continue;   // already reported above
+            if ($d["level"] === "bad") $add("disk:$n:full", "bad", $this->t("i_full", ["n" => $n, "pct" => $d["pct"]]));
+            elseif ($d["level"] === "warn") $add("disk:$n:filling", "warn", $this->t("i_filling", ["n" => $n, "pct" => $d["pct"]]));
+        }
+        // Container image updates (omve-update): failed automatic updates are red; new versions
+        // of containers not updated automatically are yellow.
+        $u = json_decode(@file_get_contents("/var/lib/omve/updates.json") ?: "{}", true) ?: [];
+        foreach ($u["failed"] ?? [] as $f) {
+            $add("update:{$f['stack']}:failed", "bad", $this->t("i_upd_failed", ["stack" => $f["stack"], "snap" => $f["snapshot"]]));
+        }
+        $manual = array_values(array_unique(array_column(array_filter($u["available"] ?? [], fn($a) => ($a["policy"] ?? "notify") !== "auto"), "name")));
+        if ($manual) $add("update:images", "warn", $this->t("i_upd_images", ["list" => implode(", ", $manual)]));
+
+        $upd = intval($info["availablePkgUpdates"] ?? 0);
+        if ($upd > 0) $add("system:updates", "warn", $this->t(($upd === 1) ? "i_sys_update" : "i_sys_updates", ["n" => $upd]),
+            "/system/updatemgmt/updates", $this->t("update_omv"));
+        if (!empty($info["rebootRequired"])) $add("system:reboot", "warn", $this->t("i_reboot"));
+
+        $conf = $this->loadConf();
+        $ids = array_column($all, "id");
+        if ($prune) {
+            $kept = array_values(array_intersect($conf["dismissed"], $ids));
+            if ($kept !== array_values($conf["dismissed"])) {
+                $conf["dismissed"] = $kept;
+                $this->saveConf($conf);
+            }
+        }
+        // Only yellow issues can be hidden: red ones always stay visible.
+        $visible = array_values(array_filter($all, fn($i) => $i["level"] === "bad" || !in_array($i["id"], $conf["dismissed"])));
+        usort($visible, fn($a, $b) => ($a["level"] === "bad" ? 0 : 1) <=> ($b["level"] === "bad" ? 0 : 1));
+        return [$visible, count($all) - count($visible)];
+    }
+
+    /**
+     * A tile made of parts shown side by side ([label, value, level, detail?], e.g. CPU | GPU).
+     * value/short/detail join the parts for the OMV dashboard; the level is the worst part.
+     */
+    private function partsTile(array &$tiles, string $id, string $label, array $parts): void
+    {
+        $level = array_reduce($parts, fn($l, $p) => $this->worst($l, $p["level"]), "none");
+        $join = fn(string $sep) => implode($sep, array_map(fn($p) => "{$p['label']} {$p['value']}", $parts));
+        $one = count($parts) === 1 && $parts[0]["label"] === $label;
+        $tiles[] = ["id" => $id, "label" => $label, "value" => $one ? $parts[0]["value"] : $join(" | "),
+            "short" => $join(" · "), "level" => $level, "url" => "", "parts" => $parts,
+            "detail" => implode(" · ", array_filter(array_map(fn($p) => $p["detail"] ?? "{$p['label']}: {$p['value']}", $parts)))];
+    }
+
+    /**
+     * Server tiles: id (stable), label, value, short (compact text for the OMV dashboard), level,
+     * url, detail (tooltip; the state tile lists the visible issues).
+     */
+    private function serverTiles(array $info, array $issues): array
+    {
+        $tiles = [];
+        $tile = function (string $id, string $label, string $value, string $short, string $level, string $url = "", string $detail = "") use (&$tiles) {
+            $tiles[] = ["id" => $id, "label" => $label, "value" => $value, "short" => $short, "level" => $level, "url" => $url,
+                "detail" => ($detail !== "") ? $detail : "$label: $value"];
+        };
+        $bad = count(array_filter($issues, fn($i) => $i["level"] === "bad"));
+        $warn = count($issues) - $bad;
+        $state = $this->t($bad ? "st_bad" : ($warn ? "st_warn" : "st_ok"));
+        $tile("state", $this->t("t_state"), $state, $state, $bad ? "bad" : ($warn ? "warn" : "ok"), "",
+            $issues ? implode(" · ", array_column($issues, "text")) : $this->t("all_fine"));
+
+        // Live meters: green < yellow < orange < red. First tile: CPU | integrated GPU | Temp
+        // (one temperature: CPU and integrated GPU are the same chip).
+        $gpus = $this->gpus();
+        $cpu = floatval($info["cpuUtilization"] ?? 0);
+        $first = [["label" => "CPU", "value" => sprintf("%d %%", round($cpu)), "level" => $this->meterLevel($cpu, 60, 75, 90)]];
+        foreach (array_filter($gpus, fn($g) => $g[3]) as $g) {
+            $first[] = ["label" => "GPU", "value" => sprintf("%d %%", round($g[1])), "level" => $this->meterLevel($g[1], 60, 75, 90)];
+            break;   // a computer has one integrated GPU
+        }
+        $t = $this->cpuTemperature();
+        $first[] = ["label" => "Temp", "value" => ($t === null) ? "—" : sprintf("%d °C", round($t)), "level" => $this->meterLevel($t, 60, 70, 85)];
+        $this->partsTile($tiles, "cpu", "CPU", $first);
+
+        // Second tile, only with dedicated GPUs: one GPU | Temp. The busiest one the host can read
+        // (ties: the lowest number); "in VM" in grey only when all are passed through to VMs.
+        $ded = array_values(array_filter($gpus, fn($g) => !$g[3]));
+        if ($ded) {
+            $n = count($ded);
+            $name = fn(int $i) => ($n === 1) ? "GPU" : "GPU$i";
+            $all = implode(" · ", array_map(fn($i, $g) => $name($i) . " " . ($g[4] ? $this->t("gpu_vm")
+                : sprintf("%d %%", round($g[1])) . (($g[2] !== null) ? sprintf(" · %d °C", round($g[2])) : "")), array_keys($ded), $ded));
+            $best = null;
+            foreach ($ded as $i => $g) {
+                if (!$g[4] && ($best === null || $g[1] > $ded[$best][1])) $best = $i;
+            }
+            $label = ($n === 1) ? "GPU" : (($best === null) ? "GPU" : "GPU$best") . " ($n)";
+            if ($best === null) {
+                $parts = [["label" => $label, "value" => $this->t("gpu_vm"), "level" => "idle", "detail" => $all]];
+            } else {
+                $g = $ded[$best];
+                $parts = [["label" => $label, "value" => sprintf("%d %%", round($g[1])), "level" => $this->meterLevel($g[1], 60, 75, 90), "detail" => $all],
+                    ["label" => "Temp", "value" => ($g[2] === null) ? "—" : sprintf("%d °C", round($g[2])), "level" => $this->meterLevel($g[2], 60, 70, 85), "detail" => ""]];
+            }
+            $this->partsTile($tiles, "gpu", "GPU", $parts);
+        }
+
+        // RAM without the ZFS cache (ARC): Linux counts the ARC as used memory, but ZFS gives it
+        // back when programs need it. ZRAM and ARC (as a share of the RAM) share the RAM tile.
+        $memTotal = floatval($info["memTotal"] ?? 0);
+        $arc = $this->arc();
+        $memUsed = max(0, floatval($info["memUsed"] ?? 0) - ($arc[0] ?? 0));
+        $memPct = $memTotal > 0 ? $memUsed * 100 / $memTotal : 0;
+        $ram = [["label" => "RAM", "value" => sprintf("%d %%", round($memPct)), "level" => $this->meterLevel($memPct, 70, 80, 90),
+            "detail" => $this->t("ram_detail", ["used" => $this->bytes($memUsed), "total" => $this->bytes($memTotal)])]];
+        $z = $this->zram();
+        if ($z !== null) {
+            $zPct = $z[1] > 0 ? $z[0] * 100 / $z[1] : 0;
+            $zv = sprintf("%d %%%s", round($zPct), $z[3] ? sprintf(" · x%.1f", $z[3]) : "");
+            $ram[] = ["label" => "ZRAM", "value" => $zv, "level" => $this->meterLevel($zPct, 50, 70, 90), "detail" => "ZRAM $zv"];
+        }
+        if ($arc !== null && $memTotal > 0) {   // a cache: never a warning, so no colour
+            $ap = round($arc[0] * 100 / $memTotal);
+            $ram[] = ["label" => "ARC", "value" => "$ap %", "level" => "none",
+                "detail" => $this->t("arc_detail", ["size" => $this->bytes($arc[0]), "pct" => $ap, "max" => $this->bytes($arc[1])])];
+        }
+        $this->partsTile($tiles, "ram", "RAM", $ram);
+
+        [$up, $down] = $this->netRate();
+        $this->partsTile($tiles, "net", $this->t("network"), [
+            ["label" => "▲ " . $this->t("up_short"), "value" => $this->rate($up), "level" => "none"],
+            ["label" => "▼ " . $this->t("down_short"), "value" => $this->rate($down), "level" => "none"]]);
+
+        $upd = intval($info["availablePkgUpdates"] ?? 0);
+        $tile("updates", $this->t("t_updates"), ($upd === 0) ? $this->t("up_to_date") : $this->t(($upd === 1) ? "n_package" : "n_packages", ["n" => $upd]),
+            ($upd === 0) ? $this->t("up_to_date") : $this->t("n_upd_short", ["n" => $upd]), ($upd === 0) ? "ok" : "warn", "/system/updatemgmt/updates");
+        if (!empty($info["rebootRequired"])) $tile("reboot", $this->t("t_reboot"), $this->t("reboot_pending"), $this->t("reboot_short"), "warn");
+
+        $up = intval(floatval(explode(" ", trim(@file_get_contents("/proc/uptime") ?: "0"))[0]));
+        $tile("uptime", $this->t("t_uptime"), $this->duration($up), $this->duration($up), "none");
+        $tile("omv", "OMV", preg_replace('/\s*\(.*\)$/', "", strval($info["version"] ?? "—")), "", "none");
+        $tile("kernel", "Kernel", preg_replace('/^Linux\s+/', "", strval($info["kernel"] ?? "—")), "", "none");
+        return $tiles;
+    }
+
+    /**
+     * docker stats ("CPU %" and memory per container). The command takes ~2 s, so it never runs
+     * inside a request: when the last reading is older than STATS_TTL a new one starts in the
+     * background (one at a time) and this request uses the last one.
+     */
+    private function dockerStats(): array
+    {
+        $raw = self::STATS_CACHE;
+        $age = is_file($raw) ? time() - filemtime($raw) : PHP_INT_MAX;
+        if ($age >= self::STATS_TTL) {
+            @mkdir(dirname($raw), 0700, true);
+            $cmd = sprintf("flock -n %s sh -c %s > /dev/null 2>&1 &", escapeshellarg("$raw.lock"),
+                escapeshellarg("docker stats --no-stream --format '{{json .}}' > $raw.tmp && mv $raw.tmp $raw"));
+            exec($cmd);
+        }
+        $stats = [];
+        foreach (@file($raw, FILE_IGNORE_NEW_LINES) ?: [] as $l) {
+            $j = json_decode($l, true);
+            if (!$j) continue;
+            $stats[$j["Name"]] = ["cpu" => $j["CPUPerc"], "mem" => explode(" / ", $j["MemUsage"])[0]];
+        }
+        return $stats;
+    }
+
+    /** Containers with state, health, autostart, critical flag, uptime and usage. */
+    public function getContainers($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $ids = $this->run(["docker", "ps", "-aq"]);
+        if (empty($ids)) return [];
+        $inspect = json_decode(implode("\n", $this->run(array_merge(["docker", "inspect"], $ids))), true) ?: [];
+        $stats = $this->dockerStats();
+        $marked = $this->loadConf()["critical"]["container"];
+        $result = [];
+        foreach ($inspect as $c) {
+            $name = ltrim($c["Name"] ?? "", "/");
+            $state = $c["State"]["Status"] ?? "unknown";
+            $health = $c["State"]["Health"]["Status"] ?? "none";
+            $policy = $c["HostConfig"]["RestartPolicy"]["Name"] ?? "no";
+            $byLabel = in_array(strtolower(strval($c["Config"]["Labels"][self::CRITICAL_LABEL] ?? "")), ["true", "1", "yes"]);
+            $critical = $marked[$name] ?? $byLabel;
+            if ($state === "running") {
+                $level = ($health === "unhealthy") ? "bad" : (($health === "starting") ? "warn" : "ok");
+            } elseif ($state === "restarting") {
+                $level = "bad";
+            } else {
+                $level = $critical ? "bad" : "off";
+            }
+            $since = "—";
+            if ($state === "running" && !empty($c["State"]["StartedAt"])) {
+                $since = $this->duration(max(0, time() - strtotime($c["State"]["StartedAt"])));
+            }
+            $result[] = [
+                "name" => $name, "state" => $state, "health" => $health, "level" => $level,
+                "critical" => $critical, "criticalByLabel" => $byLabel,
+                "autostart" => !in_array($policy, ["", "no"]), "since" => $since,
+                "cpu" => $stats[$name]["cpu"] ?? "—", "mem" => $stats[$name]["mem"] ?? "—",
+                "image" => $c["Config"]["Image"] ?? "",
+            ];
+        }
+        usort($result, fn($a, $b) => strcmp($a["name"], $b["name"]));
+        return $result;
+    }
+
+    /** Virtual machines from libvirt, with the critical flag. */
+    public function getVms($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $marked = $this->loadConf()["critical"]["vm"];
+        $result = [];
+        foreach ($this->run(["virsh", "-c", "qemu:///system", "list", "--all", "--name"]) as $name) {
+            $name = trim($name);
+            if ($name === "") continue;
+            $info = [];
+            foreach ($this->run(["virsh", "-c", "qemu:///system", "dominfo", $name]) as $l) {
+                [$k, $v] = array_map("trim", explode(":", $l, 2) + [1 => ""]);
+                $info[$k] = $v;
+            }
+            $state = $info["State"] ?? "unknown";
+            $critical = $marked[$name] ?? false;
+            if ($state === "running") $level = "ok";
+            elseif ($state === "crashed" || $critical) $level = "bad";
+            elseif ($state === "paused") $level = "warn";
+            else $level = "off";
+            $result[] = ["name" => $name, "state" => $state, "autostart" => ($info["Autostart"] ?? "") === "enable",
+                "critical" => $critical, "level" => $level, "vcpus" => intval($info["CPU(s)"] ?? 0),
+                "mem" => $this->bytes(floatval(preg_replace('/\D/', "", $info["Max memory"] ?? "0")) * 1024)];
+        }
+        return $result;
+    }
+
+    /** Root filesystem + ZFS pools with real usage and health. */
+    public function getStorage($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $result = [];
+        $df = $this->run(["df", "-B1", "--output=used,size,fstype", "/"]);
+        if (isset($df[1])) {
+            [$used, $size, $fs] = preg_split('/\s+/', trim($df[1]));
+            $pct = $size > 0 ? $used * 100 / $size : 0;
+            $result[] = ["name" => "Root", "pct" => intval(round($pct)), "used" => $this->bytes($used),
+                "size" => $this->bytes($size), "health" => $fs, "level" => $this->pctLevel($pct, 80, 90)];
+        }
+        foreach ($this->run(["zpool", "list", "-Hp", "-o", "name,alloc,size,health"]) as $l) {
+            [$name, $alloc, $size, $health] = preg_split('/\t/', $l);
+            $pct = $size > 0 ? $alloc * 100 / $size : 0;
+            $level = ($health !== "ONLINE") ? "bad" : $this->pctLevel($pct, 80, 90);
+            $result[] = ["name" => $name, "pct" => intval(round($pct)), "used" => $this->bytes($alloc),
+                "size" => $this->bytes($size), "health" => $health, "level" => $level];
+        }
+        return $result;
+    }
+
+    // ---- settings ------------------------------------------------------------------------
+
+    /** Mark or unmark a container or VM as critical (must always be running). */
+    public function setCritical($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $this->validateMethodParams($params, "rpc.omve.setcritical");
+        $conf = $this->loadConf();
+        $conf["critical"][$params["kind"]][$params["name"]] = (bool) $params["critical"];
+        ksort($conf["critical"][$params["kind"]]);
+        $this->saveConf($conf);
+        return true;
+    }
+
+    /** Hide an issue until the problem goes away. */
+    public function dismissIssue($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $this->validateMethodParams($params, "rpc.omve.dismississue");
+        $conf = $this->loadConf();
+        if (!in_array($params["id"], $conf["dismissed"])) $conf["dismissed"][] = $params["id"];
+        $this->saveConf($conf);
+        return count($conf["dismissed"]);
+    }
+
+    /** Show every hidden issue again. */
+    public function restoreIssues($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $conf = $this->loadConf();
+        $conf["dismissed"] = [];
+        $this->saveConf($conf);
+        return 0;
+    }
+}

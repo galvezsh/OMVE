@@ -1,0 +1,38 @@
+# Transmission — lives in <docker>/transmission/. Web UI with password; half-done torrents on
+# the SSD (incomplete/, own dataset, no snapshots), finished ones on the media pool.
+services:
+  transmission:
+    image: lscr.io/linuxserver/transmission:latest
+    container_name: transmission
+    restart: unless-stopped
+    labels:
+      omve.update: "auto"               # OMVE: updated automatically (ZFS snapshot first)
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    environment:
+      PUID: ${PUID}
+      PGID: ${PGID_MEDIA}
+      UMASK: "002"
+      TZ: ${TZ}
+      USER: ${WEB_USER}
+      PASS: ${WEB_PASS}
+      PEERPORT: "51413"
+    volumes:
+      - ./config:/config
+      - ./watch:/watch
+      - ./incomplete:/downloads/incomplete
+      - ${DOWNLOADS}:/downloads/complete   # same pool as media: moves there are instant
+    ports:
+      - "${WEB_PORT}:9091"
+      - "51413:51413"
+      - "51413:51413/udp"
+    healthcheck:                        # RPC answers (401/409 = alive, just needs login)
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:9091/transmission/rpc | grep -qE '^(200|401|409)$'"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits: {cpus: "1", memory: 512M, pids: 256}

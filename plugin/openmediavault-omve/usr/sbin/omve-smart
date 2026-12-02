@@ -1,0 +1,80 @@
+#!/bin/bash
+# OMVE SMART reader: health of every disk for the SpyTower "Discos" view and its alerts.
+# Each disk is read with `smartctl -n standby`: a sleeping disk is NOT woken up, it keeps its
+# last reading marked as asleep. Result: /var/lib/omve/smart.json (root only).
+# Run by omve-smart.timer every 30 minutes; the page only reads the file.
+set -uo pipefail
+
+OUT=/var/lib/omve/smart.json
+mkdir -p "$(dirname "$OUT")"
+old=$(cat "$OUT" 2>/dev/null) && jq -e '.disks' >/dev/null 2>&1 <<< "$old" || old='{"disks":{}}'
+now=$(date +%s)
+
+# Stable name of a whole disk under /dev/disk/by-id (ata-, nvme-, usb-, scsi-), else "sdX".
+by_id() {
+  local link best=""
+  for link in /dev/disk/by-id/*; do
+    case "${link##*/}" in *-part[0-9]*|wwn-*|nvme-eui.*|nvme-nvme.*) continue ;; esac
+    [ "$(readlink -f "$link")" = "/dev/$1" ] || continue
+    best=${link##*/}
+    case "$best" in ata-*|nvme-*) break ;; esac     # preferred names
+  done
+  printf '%s' "${best:-$1}"
+}
+
+# One disk as JSON. $1 = smartctl JSON (may be empty), $2 = smartctl exit status, $3 = previous
+# record of this disk (or null), $4 = by-id name, $5 = device, $6 = lsblk rotational (1/0),
+# $7 = lsblk transport (usb, sata, nvme...), $8 = lsblk size in bytes, $9 = lsblk model
+# ($8 and $9 are used when SMART gives none).
+record() {
+  jq -n --argjson prev "$3" --arg id "$4" --arg dev "$5" --argjson rc "$2" \
+        --argjson rota "$6" --arg tran "${7:-}" --argjson lsize "${8:-null}" --arg lmodel "${9:-}" \
+        --argjson now "$now" --argjson s "${1:-null}" '
+    def attr($n): ($s.ata_smart_attributes.table // []) | map(select(.id == $n)) | (.[0].raw.value // null);
+    ($s.smartctl.messages // []) | map(.string) | join(" ") as $msg |
+    if (($rc / 2 | floor) % 2 == 1) and ($msg | test("STANDBY|SLEEP"; "i")) then
+      ($prev // {id: $id, dev: $dev, smart: null}) + {asleep: true, dev: $dev}
+    else
+      ($s.nvme_smart_health_information_log // null) as $nv |
+      (($s.smart_support.available // false) or ($nv != null)) as $smart |
+      {
+        id: $id, dev: $dev, asleep: false, checked: $now, smart: $smart,
+        model: ($s.model_name // $s.scsi_model_name // (if $lmodel != "" then $lmodel else null end)),
+        usb: ($tran == "usb"),
+        serial: ($s.serial_number // null),
+        protocol: ($s.device.protocol // null),
+        size: ($s.user_capacity.bytes // $lsize),
+        rotational: (if $nv != null then false elif $s.rotation_rate != null then ($s.rotation_rate > 0)
+                     else ($rota == 1) end),
+        temp: ($s.temperature.current // null),
+        hours: ($s.power_on_time.hours // null),
+        passed: (if $smart then $s.smart_status.passed else null end),   # never `// null`: false would vanish
+        realloc: attr(5), pending: attr(197), uncorrectable: attr(198), crc: attr(199),
+        nvme: (if $nv then {critical_warning: $nv.critical_warning, percentage_used: $nv.percentage_used,
+               media_errors: $nv.media_errors, spare: $nv.available_spare,
+               spare_threshold: $nv.available_spare_threshold} else null end)
+      }
+      # Baselines: counters that only matter when they grow (old reallocations, old cable errors).
+      | .realloc_base = ($prev.realloc_base // .realloc)
+      | .crc_base = ($prev.crc_base // .crc)
+    end'
+}
+
+disks='{}'
+while IFS=$'\t' read -r name rota tran size model; do
+  case "$name" in zram*|loop*|sr*|ram*) continue ;; esac
+  id=$(by_id "$name")
+  prev=$(jq -c --arg id "$id" '.disks[$id] // null' <<< "$old")
+  json=$(smartctl -n standby -j -a "/dev/$name" 2>/dev/null)
+  rc=$?
+  jq -e . >/dev/null 2>&1 <<< "$json" || json=null
+  rec=$(record "$json" "$rc" "$prev" "$id" "/dev/$name" "${rota:-0}" "$tran" "${size:-null}" "$model") || continue
+  disks=$(jq -c --arg id "$id" --argjson r "$rec" '. + {($id): $r}' <<< "$disks")
+done < <(lsblk -dnbJ -o NAME,ROTA,TYPE,TRAN,SIZE,MODEL | jq -r '.blockdevices[] | select(.type == "disk")
+           | [.name, (if .rota == true or .rota == "1" then 1 else 0 end), (.tran // "-"), (.size // "null"),
+              (.model // "" | gsub("^\\s+|\\s+$"; ""))] | @tsv')
+
+tmp=$(mktemp "$OUT.XXXXXX")
+jq -n --argjson d "$disks" --argjson now "$now" '{time: $now, disks: $d}' > "$tmp"
+chmod 0600 "$tmp"
+mv "$tmp" "$OUT"

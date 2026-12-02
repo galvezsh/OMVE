@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SpyTower</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="spytower-192.png">
+  <link rel="stylesheet" href="omve.css">
+</head>
+<!-- Texts: the data-i18n (text) and data-i18n-title (tooltip) attributes name keys of lang/<code>.json. -->
+<body class="locked">
+  <header>
+    <div class="brand"><img class="mark" src="spytower.svg" alt="" width="28" height="28"><span class="logo">SpyTower</span><span id="host"></span><span id="meta"></span></div>
+    <div class="clock session-only"><span id="uptime"></span><span id="updated"></span></div>
+    <div class="controls session-only">
+      <label class="every" data-i18n-title="every_title">↻
+        <select id="every">
+          <option value="2">2 s</option><option value="3">3 s</option><option value="5" selected>5 s</option>
+          <option value="10">10 s</option><option value="30">30 s</option><option value="0" data-i18n="pause">Pause</option>
+        </select></label>
+      <nav class="views" aria-label="View">
+        <a href="#" data-view="overview" class="on" data-i18n="view_overview">Overview</a><a href="#discos" data-view="disks" data-i18n="view_disks">Disks</a>
+      </nav>
+    </div>
+    <div class="status session-only"><span id="state" class="pill none" data-i18n="loading">Loading…</span></div>
+    <a class="back" href="/" data-i18n="back">Back to OMV</a>
+    <button class="logout session-only" id="logout" type="button" data-i18n="logout">Log out</button>
+  </header>
+  <main>
+    <!-- Login (shown when there is no OMV session): the same login as OMV's web UI. -->
+    <form id="login" class="login card" hidden>
+      <img src="spytower.svg" alt="" width="56" height="56">
+      <h2 data-i18n="login_title">Log in</h2>
+      <p class="hint" data-i18n="login_hint">With your openmediavault administrator account.</p>
+      <label><span data-i18n="username">User</span><input id="user" autocomplete="username" required></label>
+      <label><span data-i18n="password">Password</span><input id="pass" type="password" autocomplete="current-password" required></label>
+      <button type="submit" data-i18n="login_button">Log in</button>
+      <p id="loginerr" class="err" hidden></p>
+    </form>
+    <div id="error" class="notice bad" hidden></div>
+
+    <section class="issues" id="issues" hidden></section>
+    <div class="hidden-issues" id="hidden" hidden></div>
+
+    <div id="view-overview" class="session-only">
+      <section class="tiles" id="server"></section>
+
+      <section class="card">
+        <h2><span data-i18n="history">History</span>
+          <nav class="views range" aria-label="Range"><a href="#" data-range="1h" class="on">1 h</a><a href="#" data-range="24h">24 h</a><a href="#" data-range="7d">7 d</a></nav>
+        </h2>
+        <div class="charts">
+          <div class="chart-box">
+            <div class="chart" id="cpuchart"></div>
+            <div class="legend"><span class="name" data-i18n="cpu_use">CPU use</span></div>
+          </div>
+          <div class="chart-box">
+            <div class="chart" id="netchart"></div>
+            <div class="legend"><span class="name" data-i18n="net_use">Network use</span><span>(<span class="up">▲ <span data-i18n="net_up">upload</span></span> <span class="down">▼ <span data-i18n="net_down">download</span></span>)</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2><span data-i18n="containers">Containers</span> <span id="ccount" class="count"></span><a class="goto" href="/#/services/compose/containers" target="omv" data-i18n="open_omv">Open in OMV ↗</a></h2>
+        <table class="table">
+          <thead><tr><th data-i18n="th_name">Name</th><th data-i18n="th_state">State</th><th data-i18n="th_health">Health</th><th data-i18n="th_autostart">Autostart</th><th data-i18n="th_since">Up for</th><th class="num">CPU</th><th class="num">RAM</th></tr></thead>
+          <tbody id="containers"></tbody>
+        </table>
+        <p id="cempty" class="empty" hidden data-i18n="no_containers">Docker stopped or no containers.</p>
+      </section>
+
+      <div class="cols">
+        <section class="card">
+          <h2><span data-i18n="vms">Virtual machines</span> <span id="vcount" class="count"></span><a class="goto" href="/#/services/kvm/vm" target="omv" data-i18n="open_omv">Open in OMV ↗</a></h2>
+          <table class="table">
+            <thead><tr><th data-i18n="th_name">Name</th><th data-i18n="th_state">State</th><th data-i18n="th_autostart">Autostart</th><th class="num">vCPU</th><th class="num">RAM</th></tr></thead>
+            <tbody id="vms"></tbody>
+          </table>
+          <p id="vempty" class="empty" hidden data-i18n="no_vms">No virtual machines.</p>
+        </section>
+        <section class="card">
+          <h2><span data-i18n="storage">Storage</span><a class="goto" href="/#/storage/zfs/pools" target="omv" data-i18n="open_omv">Open in OMV ↗</a></h2>
+          <div id="storage" class="bars"></div>
+        </section>
+      </div>
+    </div>
+
+    <div id="view-disks" class="session-only" hidden>
+      <div id="pools"></div>
+      <section class="card">
+        <h2><span data-i18n="other_disks">Other disks</span> <span class="count" data-i18n="outside_pools">outside the pools</span></h2>
+        <table class="table disks">
+          <thead><tr><th data-i18n="th_disk">Disk</th><th data-i18n="th_type">Type</th><th>SMART</th><th class="num" data-i18n="th_temp">Temp.</th><th class="num" data-i18n="th_sectors">Bad sectors</th><th class="num" data-i18n="th_hours">Hours</th><th data-i18n="th_notes">Notes</th></tr></thead>
+          <tbody id="others"></tbody>
+        </table>
+        <p id="oempty" class="empty" hidden data-i18n="none">None.</p>
+      </section>
+      <div class="foot">
+        <span id="smartfoot"></span>
+        <a class="goto button" href="/#/storage/smart/devices" target="omv" data-i18n="smart_button">SMART in OMV ↗</a>
+      </div>
+    </div>
+  </main>
+  <script src="omve.js"></script>
+</body>
+</html>

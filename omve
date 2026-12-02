@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# OMVE — Open Media Virtual Environment: turns a fresh OpenMediaVault 8 into a NAS with Docker
+# and KVM on ZFS, from a YAML profile. Blocks and layout: AGENTS.md. Usage: omve --help.
+set -Eeuo pipefail
+export LC_ALL=C.UTF-8     # tools' output (virsh, sshd, zpool...) is parsed: never localized
+umask 022
+
+OMVE_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+OMVE_VERSION="0.10.0"
+OMVE_REBOOT=0
+OMVE_REBOOT_ADVISED=0
+OMVE_PROFILE_ARG=""
+
+for f in common config preflight kernel zfs packages memory usb identity ssh banner storage docker virt health dashboard; do
+  # shellcheck disable=SC1090
+  . "$OMVE_DIR/lib/$f.sh"
+done
+
+# @description Show the command help.
+usage() {
+  cat <<EOF
+OMVE $OMVE_VERSION — prepara un OpenMediaVault 8 recién instalado.
+
+Uso: omve <orden> [opciones]
+
+Órdenes:
+  install     Ejecuta la siguiente fase pendiente (se puede repetir sin riesgo).
+  status      Muestra las comprobaciones y el estado sin cambiar nada.
+  storage     Solo el bloque 3 (pools, datasets, carpetas compartidas, Samba) según el perfil.
+  health      Solo el bloque 6 (SMART, scrubs, snapshots, parada de discos, copia del USB).
+
+Opciones:
+  --reboot    Reinicia solo cuando haga falta, sin preguntar.
+  --dry-run   Bloque 3 (storage): enseña lo que haría sin cambiar nada.
+  --profile PERFIL
+              Tu perfil: un archivo .yaml (o la carpeta que contiene perfil.yaml).
+              Se recuerda para las fases siguientes.
+  --yes       Responde "sí" a todas las preguntas (nunca a la de las claves SSH).
+  --confirm-ssh-keys
+              Confirma que ya entras por SSH con clave: desactiva la contraseña.
+  -h, --help  Esta ayuda.
+
+Antes de OMVE: instala OMV 8 desde la ISO. OMVE hace el resto (actualizar, omv-extras, kernel...).
+EOF
+}
+
+# @description Reboot now if allowed by --reboot or by the user.
+# @arg $1 string Reason shown before the question.
+maybe_reboot() {
+  if (( OMVE_REBOOT )) || ask "$1 ¿Reiniciar ahora?"; then
+    log "REBOOT"
+    systemctl reboot
+  else
+    info "Reinicia cuando puedas y vuelve a ejecutar: $OMVE_DIR/omve install"
+  fi
+}
+
+# @description True when the profile leaves an optional block on (default: on).
+# @arg $1 string Config key of the block: docker | virtualization | dashboard.
+block_enabled() { [[ "$(cfg ".$1.enabled" true)" == "true" ]]; }
+
+# @description Block 1 (second half, after the reboot): kernels, ZFS, memory, tools, USB care.
+stage2() {
+  stage2_kernel
+  setup_zfs
+  setup_arc
+  install_plugins
+  install_tools
+  setup_zram
+  usb_care
+  state_set STAGE2_DONE 1
+  title "Bloque 1 terminado: sistema base"
+  ok "Kernel $(uname -r), ZFS $(cat /sys/module/zfs/version), memoria y USB listos"
+  run_blocks
+  if (( OMVE_REBOOT_ADVISED )); then
+    maybe_reboot "Hace falta un reinicio para activar writecache."
+  fi
+}
+
+# @description Blocks 2 to 7, in order; optional ones can be turned off in the profile.
+run_blocks() {
+  setup_identity; setup_ssh; setup_banner
+  state_set BLOCK2_DONE 1
+  title "Bloque 2 terminado: identidad y acceso"
+  if [[ "$(state_get SSH_KEYS_CONFIRMED)" != "1" ]]; then
+    warn "SSH aún acepta contraseña: confírmalo cuando entres con clave (--confirm-ssh-keys)."
+  fi
+
+  setup_storage
+  state_set BLOCK3_DONE 1
+  title "Bloque 3 terminado: almacenamiento"
+
+  if block_enabled docker; then
+    setup_docker; state_set BLOCK4_DONE 1
+    title "Bloque 4 terminado: Docker"
+    info "Crea tus contenedores en la web: Servicios → Compose → Archivos (plantillas en stacks/)."
+  fi
+  if block_enabled virtualization; then
+    setup_virtualization; state_set BLOCK5_DONE 1
+    title "Bloque 5 terminado: virtualización"
+  fi
+  setup_health; state_set BLOCK6_DONE 1
+  title "Bloque 6 terminado: salud y copias"
+  if block_enabled dashboard; then
+    setup_dashboard; state_set BLOCK7_DONE 1
+    title "Bloque 7 terminado: panel SpyTower"
+  fi
+}
+
+# @description Common start of every changing command: root, private log, one run at a time.
+# @arg $1 string Command name (for the log).
+start_run() {
+  (( EUID == 0 )) || die "Hay que ejecutarlo como root (sudo $0 $1)"
+  log_init
+  single_instance
+  log "==== omve $OMVE_VERSION $1 ===="
+}
+
+# @description storage: run only Block 3 (pools, datasets, shares) — needs Blocks 1–2.
+cmd_storage() {
+  start_run storage
+  load_configuration remember
+  [[ "$(state_get BLOCK2_DONE)" == "1" ]] || die "Primero termina los bloques 1 y 2 (omve install)"
+  setup_storage
+  (( OMVE_DRY_RUN )) || state_set BLOCK3_DONE 1
+}
+
+# @description health: run only Block 6 (needs Block 3).
+cmd_health() {
+  start_run health
+  load_configuration remember
+  [[ "$(state_get BLOCK3_DONE)" == "1" ]] || die "Primero termina el bloque 3 (almacenamiento)"
+  setup_health
+  state_set BLOCK6_DONE 1
+}
+
+# @description Load the configuration: --profile, else the profile remembered from a previous run.
+#   Only commands that change the server remember the profile ("status" changes nothing).
+# @arg $1 string "remember" to save the profile path for later runs.
+load_configuration() {
+  local dir="$OMVE_PROFILE_ARG"
+  if [[ -z "$dir" ]]; then
+    dir=$(state_get PROFILE)
+    [[ -z "$dir" ]] && dir=$(state_get PROFILE_DIR)   # remembered by OMVE before 0.10
+    [[ -z "$dir" || -e "$dir" ]] || die "El perfil recordado ya no existe ($dir): indícalo con --profile"
+  fi
+  config_load "$dir"
+  if [[ "${1:-}" == "remember" && -n "$OMVE_PROFILE_DIR" ]] && (( EUID == 0 )); then
+    state_set PROFILE "$OMVE_PROFILE_FILE"
+  fi
+  if [[ -n "$OMVE_PROFILE_DIR" ]]; then info "Perfil: $OMVE_PROFILE_FILE"; fi
+}
+
+# @description install: run the next pending stage.
+cmd_install() {
+  if (( EUID == 0 )); then start_run install; fi    # else preflight explains it, changing nothing
+  load_configuration remember
+  preflight
+  title "Cambios pendientes de OMV"
+  omv_apply
+  ok "Configuración de OMV aplicada (como el botón Aplicar de la web)"
+
+  if [[ "$(state_get STAGE1_DONE)" == "1" && "$(state_get STAGE1_BOOT_ID)" == "$(boot_id)" ]] \
+     && ! running_pve_kernel; then
+    title "Reinicio pendiente"
+    info "La fase 1 ya está hecha: falta reiniciar con el kernel de Proxmox."
+    maybe_reboot "Reinicio pendiente."
+    return 0
+  fi
+
+  if [[ "$(state_get STAGE1_DONE)" != "1" ]]; then
+    stage1_kernel
+    state_set STAGE1_DONE 1
+    state_set STAGE1_BOOT_ID "$(boot_id)"
+    if ! running_pve_kernel; then
+      title "Fase 1 terminada"
+      maybe_reboot "Hay que reiniciar para usar el kernel de Proxmox."
+      return 0
+    fi
+  fi
+  stage2
+}
+
+# @description status: read-only report.
+cmd_status() {
+  load_configuration
+  title "Estado de OMVE"
+  check_root
+  check_os; check_omv; check_omvextras; check_virtualization; check_system_disk
+  if running_pve_kernel; then ok "Kernel de Proxmox en uso: $(uname -r)"; else warn "Kernel en uso: $(uname -r) (no es de Proxmox)"; fi
+  if [[ -z "$(debian_kernel_packages)" ]]; then ok "Sin kernels de Debian"; else warn "Kernels de Debian instalados"; fi
+  if [[ -r /sys/module/zfs/parameters/zfs_arc_max ]]; then
+    ok "ZFS $(cat /sys/module/zfs/version), ARC máx $(( $(cat /sys/module/zfs/parameters/zfs_arc_max) / 1073741824 )) GiB"
+  else warn "Módulo ZFS no cargado"; fi
+  info "Swap: $(swapon --show=NAME,SIZE,PRIO --noheadings | tr -s ' ' | paste -sd ';' -)"
+  info "Fases: 1=$(state_get STAGE1_DONE) 2=$(state_get STAGE2_DONE) · bloque 2=$(state_get BLOCK2_DONE) · claves SSH confirmadas=$(state_get SSH_KEYS_CONFIRMED) · bloques 3-7=$(for b in 3 4 5 6 7; do printf '%s' "$(state_get BLOCK${b}_DONE)"; [[ $b == 7 ]] || printf '·'; done)"
+}
+
+# @description Entry point: parse the command and its options, then run it.
+# @arg $@ string Command line.
+main() {
+  local cmd="${1:-}"
+  [[ $# -gt 0 ]] && shift
+  while [[ $# -gt 0 ]]; do
+    # shellcheck disable=SC2034  # the OMVE_* flags are read in lib/*.sh
+    case "$1" in
+      --reboot) OMVE_REBOOT=1 ;;
+      --yes) OMVE_ASSUME_YES=1 ;;
+      --confirm-ssh-keys) OMVE_CONFIRM_SSH_KEYS=1 ;;
+      --dry-run) OMVE_DRY_RUN=1 ;;
+      --profile) shift; [[ $# -gt 0 ]] || die "--profile necesita el archivo del perfil"; OMVE_PROFILE_ARG="$1" ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage; die "Opción desconocida: $1" ;;
+    esac
+    shift
+  done
+  case "$cmd" in
+    install) cmd_install ;;
+    status) cmd_status ;;
+    storage) cmd_storage ;;
+    health) cmd_health ;;
+    -h|--help|"") usage ;;
+    *) usage; die "Orden desconocida: $cmd" ;;
+  esac
+}
+
+main "$@"

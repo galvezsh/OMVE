@@ -1,0 +1,1 @@
+{"smartctl":{"exit_status":4,"messages":[]},"device":{"name":"/dev/sdg","protocol":"ATA"},"model_name":"QEMU HARDDISK","serial_number":"OMVE-USB1","user_capacity":{"bytes":68719476736},"smart_support":{"available":false}}

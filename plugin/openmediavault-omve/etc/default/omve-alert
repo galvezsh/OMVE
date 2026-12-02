@@ -1,0 +1,5 @@
+# OMVE alerts (omve-alert.timer checks every 2 minutes).
+# Hours between reminders while a red problem is still there.
+REMIND_HOURS=12
+# Minutes between two automatic restarts of the same essential (★) container that is unhealthy.
+AUTOHEAL_MINUTES=10

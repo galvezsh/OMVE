@@ -1,0 +1,7 @@
+[Unit]
+Description=OMVE: check and apply container image updates
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/omve-update

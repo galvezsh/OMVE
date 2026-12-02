@@ -1,0 +1,3 @@
+/etc/nginx/openmediavault-webgui.d/omve.conf
+/etc/default/omve-alert
+/etc/default/omve-update

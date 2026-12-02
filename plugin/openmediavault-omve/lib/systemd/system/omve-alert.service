@@ -1,0 +1,7 @@
+[Unit]
+Description=OMVE: e-mail alerts for serious problems
+After=openmediavault-engined.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/omve-alert

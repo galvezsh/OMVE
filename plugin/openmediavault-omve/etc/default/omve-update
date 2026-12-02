@@ -1,0 +1,4 @@
+# OMVE image updates (omve-update.timer runs daily at ~04:30).
+# Containers labelled `omve.update: auto` are updated every AUTO_DAYS days (ZFS snapshot first).
+# Everything else is only reported on the OMVE dashboard.
+AUTO_DAYS=14

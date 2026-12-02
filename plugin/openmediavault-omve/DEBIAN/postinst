@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+case "$1" in
+    configure)
+        # Rebuild the web UI so the dashboard widgets appear.
+        dpkg-trigger update-workbench
+        # Serve the OMVE page (/spytower/) through OMV's nginx.
+        if nginx -t >/dev/null 2>&1; then systemctl reload nginx || true; fi
+        # E-mail alerts for serious problems.
+        systemctl daemon-reload
+        systemctl enable --now omve-alert.timer >/dev/null 2>&1 || true
+        # Daily check of container image updates.
+        systemctl enable --now omve-update.timer >/dev/null 2>&1 || true
+        # SMART readings for the "Discos" view (every 30 min; a first reading right now).
+        systemctl enable --now omve-smart.timer >/dev/null 2>&1 || true
+        systemctl start --no-block omve-smart.service >/dev/null 2>&1 || true
+        # The power estimate of 0.12 was dropped (not precise enough): remove its leftovers.
+        systemctl disable --now omve-power.timer >/dev/null 2>&1 || true
+        rm -rf /var/lib/rrdcached/db/omve /etc/omve/power.json /run/omve/power.json /run/omve/rapl.state /run/omve/cpustat.state
+    ;;
+esac
+exit 0

@@ -1,0 +1,85 @@
+#!/bin/bash
+# OMVE image updates (omve-update.timer, daily):
+# - checks every container's image against its registry (no download);
+# - containers labelled omve.update=auto are updated every AUTO_DAYS: ZFS snapshot of the stack's
+#   dataset first, then `docker compose pull && up -d`; if they are not healthy after 3 minutes, a
+#   red issue is recorded and root (OMV e-mail) is told how to roll back (waits up to 10 min);
+# - everything else is only reported (yellow issue on the OMVE dashboard).
+set -uo pipefail
+STATE=/var/lib/omve/updates.json
+AUTO_DAYS=14
+[ -f /etc/default/omve-update ] && . /etc/default/omve-update
+
+# Texts in the server language (/etc/omve/language, written by OMVE from the profile), from the
+# page's language files; English when a text is missing. t KEY [NAME VALUE]...
+LANG_DIR=/usr/share/openmediavault-omve/www/lang
+lang=$(cat /etc/omve/language 2>/dev/null || true)
+[ -f "$LANG_DIR/$lang.json" ] || lang=en
+t() {
+  local key=$1; shift
+  jq -rn --arg k "$key" --slurpfile en "$LANG_DIR/en.json" --slurpfile own "$LANG_DIR/$lang.json" \
+    '($own[0][$k] // $en[0][$k] // $k) as $s
+     | reduce range(0; $ARGS.positional | length; 2) as $i ($s; gsub("\\{" + $ARGS.positional[$i] + "\\}"; $ARGS.positional[$i + 1]))' \
+    --args "$@"
+}
+systemctl is-active --quiet docker || exit 0
+now=$(date +%s)
+mkdir -p "$(dirname "$STATE")"
+[ -s "$STATE" ] || echo '{}' > "$STATE"
+last_auto=$(jq -r '.last_auto // 0' "$STATE")
+
+# Remote digest of an image tag, or nothing.
+remote_digest() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest // empty'; }
+
+available=(); auto_dirs=()
+while IFS='|' read -r name image policy dir svc; do
+  [[ "$image" == *@sha256:* ]] && continue                    # pinned by digest: never updated
+  rd=$(remote_digest "$image"); [ -n "$rd" ] || continue
+  # Here-string, not a pipe into grep -q: with pipefail the writer's SIGPIPE would fake an update.
+  grep -qF "$rd" <<< "$(docker image inspect "$image" --format '{{range .RepoDigests}}{{.}} {{end}}' 2>/dev/null)" && continue
+  available+=("$(jq -nc --arg n "$name" --arg i "$image" --arg p "${policy:-notify}" '{name: $n, image: $i, policy: $p}')")
+  if [ "${policy:-notify}" = "auto" ] && [ -n "$dir" ] && [ -n "$svc" ]; then auto_dirs+=("$dir|$svc"); fi
+done < <(docker ps -a --format '{{.Names}}' | xargs -r docker inspect --format \
+  '{{.Name}}|{{.Config.Image}}|{{index .Config.Labels "omve.update"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.service"}}' | sed 's|^/||')
+
+updated=(); failed=(); ran=0
+if (( ${#auto_dirs[@]} )) && (( now - last_auto >= AUTO_DAYS * 86400 )); then
+  for dir in $(printf '%s\n' "${auto_dirs[@]}" | cut -d'|' -f1 | sort -u); do
+    mapfile -t svcs < <(printf '%s\n' "${auto_dirs[@]}" | awk -F'|' -v d="$dir" '$1 == d {print $2}' | sort -u)
+    ds=$(findmnt -no SOURCE -T "$dir"); snap=""
+    if [ "$(findmnt -no FSTYPE -T "$dir")" = "zfs" ]; then
+      snap="$ds@omve-update-$(date +%Y%m%d-%H%M)"
+      # Own dataset: snapshot it with its children (config/, data/...); else only the dataset that holds it.
+      if [ "$(findmnt -no TARGET -T "$dir")" = "$dir" ]; then zfs snapshot -r "$snap"; else zfs snapshot "$snap"; fi
+    fi
+    ( cd "$dir" && docker compose pull -q "${svcs[@]}" && docker compose up -d "${svcs[@]}" ) >/dev/null 2>&1
+    # Wait up to 10 min: an app upgrade (e.g. Nextcloud migrating its database) can take a while.
+    for _ in $(seq 1 40); do
+      sleep 15
+      bad=$(cd "$dir" && docker compose ps -a --format '{{.Service}} {{.State}} {{.Health}}' "${svcs[@]}" | awk '$2 != "running" || $3 == "unhealthy" || $3 == "starting" {print $1}')
+      [ -z "$bad" ] && break
+    done
+    stack=$(basename "$dir")
+    if [ -n "$bad" ]; then
+      failed+=("$(jq -nc --arg s "$stack" --arg n "$snap" '{stack: $s, snapshot: $n}')")
+      t mail_upd_body stack "$stack" bad "$bad" dir "$dir" snap "${snap:-$(t no_snapshot)}" |
+        mail -a "Content-Type: text/plain; charset=UTF-8" -s "$(t mail_upd_subject stack "$stack")" root
+    else
+      updated+=("$(jq -nc --arg s "$stack" --arg n "$snap" '{stack: $s, snapshot: $n}')")
+    fi
+    logger -t omve-update "actualizado $stack (${bad:+fallo: $bad})"
+  done
+  docker image prune -f >/dev/null 2>&1
+  last_auto=$now; ran=1
+fi
+# Results of the last automatic run stay visible until the next one.
+if (( ! ran )); then
+  mapfile -t updated < <(jq -c '.updated // [] | .[]' "$STATE")
+  mapfile -t failed < <(jq -c '.failed // [] | .[]' "$STATE")
+fi
+
+jq -n --argjson c "$now" --argjson a "$last_auto" --argjson d "$AUTO_DAYS" \
+  --argjson av "$(printf '%s\n' "${available[@]:-}" | jq -sc 'map(select(. != null))')" \
+  --argjson up "$(printf '%s\n' "${updated[@]:-}" | jq -sc 'map(select(. != null))')" \
+  --argjson fa "$(printf '%s\n' "${failed[@]:-}" | jq -sc 'map(select(. != null))')" \
+  '{checked: $c, last_auto: $a, auto_days: $d, available: $av, updated: $up, failed: $fa}' > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"

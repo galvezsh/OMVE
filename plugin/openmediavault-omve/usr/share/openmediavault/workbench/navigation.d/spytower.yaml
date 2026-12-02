@@ -1,0 +1,13 @@
+# SpyTower (openmediavault-omve): opens the status page /spytower/ in a new browser tab.
+# OMV's /externalRedirect/<url> route calls window.open(url, "_blank").
+version: "1.0"
+type: navigation-item
+data:
+  path: "spytower"
+  position: 15
+  text: "SpyTower"
+  icon: mdi:binoculars
+  url: "/externalRedirect/%2Fspytower%2F"
+  permissions:
+    role:
+    - admin

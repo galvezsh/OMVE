@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+<title>OMVE</title>
+<defs>
+<linearGradient id="obg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#22344f"/><stop offset="1" stop-color="#152238"/></linearGradient>
+<linearGradient id="ozfs" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2dd4bf"/><stop offset="1" stop-color="#0f9488"/></linearGradient>
+</defs>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="url(#obg)"/>
+<!-- NAS / media -->
+<rect x="12" y="9" width="40" height="9" rx="2.5" fill="#f59e0b"/>
+<path d="M16 11 L21 13.5 L16 16 Z" fill="#ffffff"/>
+<rect x="24" y="12.6" width="14" height="1.8" rx=".9" fill="#ffffff" opacity=".85"/>
+<circle cx="48" cy="13.5" r="1.4" fill="#ffffff"/>
+<!-- Docker containers -->
+<rect x="12" y="21" width="40" height="9" rx="2.5" fill="#3b82f6"/>
+<rect x="15.5" y="23" width="5" height="5" rx="1" fill="#ffffff"/>
+<rect x="22" y="23" width="5" height="5" rx="1" fill="#ffffff"/>
+<rect x="28.5" y="23" width="5" height="5" rx="1" fill="#ffffff" opacity=".6"/>
+<circle cx="48" cy="25.5" r="1.4" fill="#ffffff"/>
+<!-- virtual machines -->
+<rect x="12" y="33" width="40" height="9" rx="2.5" fill="#8b5cf6"/>
+<rect x="15.5" y="34.8" width="9" height="5.4" rx="1" fill="none" stroke="#ffffff" stroke-width="1.4"/>
+<rect x="15.5" y="34.8" width="9" height="1.8" fill="#ffffff"/>
+<rect x="27" y="37.1" width="11" height="1.8" rx=".9" fill="#ffffff" opacity=".85"/>
+<circle cx="48" cy="37.5" r="1.4" fill="#ffffff"/>
+<!-- ZFS pool: the base everything sits on -->
+<path d="M10 49 v6 a22 3.6 0 0 0 44 0 v-6" fill="url(#ozfs)"/>
+<ellipse cx="32" cy="49" rx="22" ry="3.6" fill="#5eead4"/>
+<ellipse cx="32" cy="49" rx="9" ry="1.4" fill="#0f9488" opacity=".55"/>
+</svg>

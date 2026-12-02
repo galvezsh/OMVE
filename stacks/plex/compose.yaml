@@ -1,0 +1,36 @@
+# Plex Media Server — lives in <docker>/plex/. Media read-only, own UID, bridge network.
+# GPU (/dev/dri) is in compose.gpu.yaml: enable it in .env with COMPOSE_FILE.
+services:
+  plex:
+    image: lscr.io/linuxserver/plex:latest
+    container_name: plex
+    restart: unless-stopped
+    labels:
+      omve.update: "auto"               # OMVE: updated automatically (ZFS snapshot first)
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    environment:
+      PUID: ${PUID}
+      PGID: ${PGID_MEDIA}
+      TZ: ${TZ}
+      VERSION: docker
+    volumes:
+      - ./config:/config
+      - ./transcode:/transcode            # own dataset, no snapshots
+      - ${MEDIA}/movies:/movies:ro
+      - ${MEDIA}/series:/series:ro
+      - ${MEDIA}/cartoons:/cartoons:ro
+      - ${MEDIA}/photos:/photos:ro
+    ports:
+      - "32400:32400/tcp"                 # web + apps
+      - "32410-32414:32410-32414/udp"     # LAN discovery (GDM)
+    healthcheck:                        # the server answers on its local API
+      test: ["CMD-SHELL", "curl -fs http://localhost:32400/identity >/dev/null"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+    deploy:
+      resources:
+        limits: {cpus: "${CPUS:-4}", memory: 2048M, pids: 512}

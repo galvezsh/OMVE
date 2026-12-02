@@ -1,0 +1,91 @@
+#!/bin/bash
+# OMVE alerts: e-mail when a red issue appears, keeps reminding while it lasts, and says when
+# it is fixed. Mail goes to root, which OMV forwards to the address set in
+# System > Notification. Run by omve-alert.timer.
+set -euo pipefail
+
+STATE=/var/lib/omve/alerts.json
+REMIND_HOURS=12
+[ -f /etc/default/omve-alert ] && . /etc/default/omve-alert
+
+# Texts in the server language (/etc/omve/language, written by OMVE from the profile), from the
+# page's language files; English when a text is missing. t KEY [NAME VALUE]...
+LANG_DIR=/usr/share/openmediavault-omve/www/lang
+lang=$(cat /etc/omve/language 2>/dev/null || true)
+[ -f "$LANG_DIR/$lang.json" ] || lang=en
+t() {
+  local key=$1; shift
+  jq -rn --arg k "$key" --slurpfile en "$LANG_DIR/en.json" --slurpfile own "$LANG_DIR/$lang.json" \
+    '($own[0][$k] // $en[0][$k] // $k) as $s
+     | reduce range(0; $ARGS.positional | length; 2) as $i ($s; gsub("\\{" + $ARGS.positional[$i] + "\\}"; $ARGS.positional[$i + 1]))' \
+    --args "$@"
+}
+
+# Send one e-mail to root (UTF-8).
+send() {
+  printf '%s\n' "$2" | mail -a "Content-Type: text/plain; charset=UTF-8" -s "$1" root
+  logger -t omve-alert "enviado: $1"
+}
+
+# Self-healing: containers marked as essential (label omve.critical or the star in SpyTower) that
+# Docker reports unhealthy (their health check failed several times in a row) are restarted, at
+# most once every AUTOHEAL_MINUTES each. Docker never restarts an unhealthy container by itself
+# (e.g. a hung Pi-hole stays hung). The new start time is checked; else stop + start.
+AUTOHEAL_MINUTES=${AUTOHEAL_MINUTES:-10}
+HEAL=/var/lib/omve/autoheal.json
+if systemctl is-active --quiet docker; then
+  mkdir -p "$(dirname "$HEAL")"
+  [ -s "$HEAL" ] || echo '{}' > "$HEAL"
+  while read -r name; do
+    [ -n "$name" ] || continue
+    last=$(jq -r --arg n "$name" '.[$n] // 0' "$HEAL")
+    (( $(date +%s) - last >= AUTOHEAL_MINUTES * 60 )) || continue
+    before=$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null)
+    docker restart -t 15 "$name" >/dev/null 2>&1
+    if [ "$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null)" = "$before" ]; then
+      docker stop -t 15 "$name" >/dev/null 2>&1; docker start "$name" >/dev/null 2>&1
+    fi
+    if [ "$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null)" != "$before" ]; then
+      logger -t omve-alert "autoheal: reiniciado $name (imprescindible y enfermo)"
+    else
+      logger -t omve-alert "autoheal: no se pudo reiniciar $name"
+    fi
+    jq --arg n "$name" --argjson t "$(date +%s)" '.[$n] = $t' "$HEAL" > "$HEAL.tmp" && mv "$HEAL.tmp" "$HEAL"
+  done < <(omv-rpc -u admin Omve getContainers 2>/dev/null \
+             | jq -r '.[]? | select(.critical and .state == "running" and .health == "unhealthy") | .name')
+fi
+
+data=$(omv-rpc -u admin Omve getAlerts)
+now=$(date +%s)
+mkdir -p "$(dirname "$STATE")"
+[ -s "$STATE" ] || echo '{}' > "$STATE"
+state=$(cat "$STATE")
+
+new=""; remind=""; fixed=""
+# New problems and reminders.
+while IFS=$'\t' read -r id text; do
+  [ -z "$id" ] && continue
+  first=$(jq -r --arg id "$id" '.[$id].first // empty' <<< "$state")
+  last=$(jq -r --arg id "$id" '.[$id].sent // empty' <<< "$state")
+  if [ -z "$first" ]; then
+    new+="🔴 $text"$'\n'
+    state=$(jq --arg id "$id" --arg t "$text" --argjson n "$now" '.[$id] = {first: $n, sent: $n, text: $t}' <<< "$state")
+  elif (( now - last >= REMIND_HOURS * 3600 )); then
+    remind+="🔴 $text ($(t mail_since date "$(date -d "@$first" '+%d/%m %H:%M')"))"$'\n'
+    state=$(jq --arg id "$id" --argjson n "$now" '.[$id].sent = $n' <<< "$state")
+  fi
+done < <(jq -r '.issues[] | [.id, .text] | @tsv' <<< "$data")
+
+# Problems that are gone.
+current=$(jq -c '[.issues[].id]' <<< "$data")
+while IFS=$'\t' read -r id text; do
+  [ -z "$id" ] && continue
+  fixed+="✅ $text"$'\n'
+  state=$(jq --arg id "$id" 'del(.[$id])' <<< "$state")
+done < <(jq -r --argjson cur "$current" 'to_entries[] | select(.key as $k | $cur | index($k) | not) | [.key, .value.text] | @tsv' <<< "$state")
+
+page=$(t mail_detail url "http://$(hostname -I | awk '{print $1}')/spytower/")
+[ -n "$new" ] && send "$(t mail_new)" "$new"$'\n'"$page"
+[ -n "$remind" ] && send "$(t mail_remind)" "$remind"$'\n'"$page"
+[ -n "$fixed" ] && send "$(t mail_fixed)" "$fixed"$'\n'"$page"
+printf '%s\n' "$state" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"

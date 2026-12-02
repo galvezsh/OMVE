@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+case "$1" in
+    remove|purge)
+        dpkg-trigger update-workbench || true
+        rm -rf /run/omve
+        systemctl daemon-reload || true
+        if nginx -t >/dev/null 2>&1; then systemctl reload nginx || true; fi
+    ;;
+esac
+exit 0

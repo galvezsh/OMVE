@@ -1,0 +1,7 @@
+[Unit]
+Description=OMVE: read the SMART health of the disks (sleeping disks are not woken up)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/omve-smart
+Nice=10

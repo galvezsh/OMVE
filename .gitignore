@@ -1,0 +1,19 @@
+# Secrets and local settings
+*.env
+secrets/
+omve.local.conf
+# Logs and temp
+*.log
+tmp/
+# VM test images
+*.qcow2
+*.iso
+# Raw server backups (contain secrets)
+backups/
+# Real stack env files
+stacks/**/.env
+# Built packages
+dist/
+
+# Agent working notes (local only: they hold personal data)
+CONTEXT.md

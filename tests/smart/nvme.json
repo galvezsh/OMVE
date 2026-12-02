@@ -1,0 +1,2 @@
+{"smartctl":{"exit_status":0,"messages":[]},"device":{"name":"/dev/nvme0","protocol":"NVMe"},"model_name":"CT500P3SSD8","serial_number":"NV-TEST01","user_capacity":{"bytes":500107862016},"smart_support":{"available":true,"enabled":true},"smart_status":{"passed":true},"temperature":{"current":44},"power_on_time":{"hours":5120},
+"nvme_smart_health_information_log":{"critical_warning":0,"temperature":44,"available_spare":100,"available_spare_threshold":5,"percentage_used":3,"media_errors":0}}

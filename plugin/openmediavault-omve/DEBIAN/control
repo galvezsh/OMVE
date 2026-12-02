@@ -1,0 +1,11 @@
+Package: openmediavault-omve
+Version: 0.17.0
+Architecture: all
+Section: net
+Priority: optional
+Depends: openmediavault (>= 8), jq, bsd-mailx, smartmontools, rrdtool
+Maintainer: OMVE <omve@localhost>
+Description: OMVE dashboard for openmediavault
+ Clear, colour-coded dashboard cards for an always-on OMV server: server state with
+ pending package updates, Docker containers, KVM virtual machines, ZFS pools and the SMART
+ health of every disk.

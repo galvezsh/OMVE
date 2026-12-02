@@ -1,0 +1,44 @@
+[
+  {
+    "type": "rpc",
+    "id": "rpc.omve.setcritical",
+    "params": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["container", "vm"], "required": true },
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", "required": true },
+        "critical": { "type": "boolean", "required": true }
+      }
+    }
+  },
+  {
+    "type": "rpc",
+    "id": "rpc.omve.lang",
+    "params": {
+      "type": "object",
+      "properties": {
+        "lang": { "type": "string", "enum": ["es", "en", "pt", "fr", "de", "it"], "required": false }
+      }
+    }
+  },
+  {
+    "type": "rpc",
+    "id": "rpc.omve.gethistory",
+    "params": {
+      "type": "object",
+      "properties": {
+        "range": { "type": "string", "enum": ["1h", "24h", "7d"], "required": true }
+      }
+    }
+  },
+  {
+    "type": "rpc",
+    "id": "rpc.omve.dismississue",
+    "params": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,200}$", "required": true }
+      }
+    }
+  }
+]

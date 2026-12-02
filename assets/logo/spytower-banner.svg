@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 330 80" width="330" height="80">
+<title>SpyTower</title>
+<g transform="translate(8 8)"><defs><linearGradient id="sg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b3557"/><stop offset="1" stop-color="#2b6cb0"/></linearGradient></defs>
+<rect x="2" y="2" width="60" height="60" rx="14" fill="url(#sg)"/>
+<!-- scan beams from the cabin -->
+<path d="M17 25.5 L4 19 L4 33 Z" fill="#9fd0ff" opacity=".18"/>
+<path d="M47 25.5 L60 19 L60 33 Z" fill="#9fd0ff" opacity=".18"/>
+<!-- legs and lattice -->
+<g stroke="#dfe8f3" stroke-linecap="round">
+<path d="M21 37 L16 57 M43 37 L48 57" stroke-width="3"/>
+<path d="M20 42 L45.5 52 M44 42 L18.5 52 M18.6 47.5 L45.4 47.5" stroke-width="1.6" opacity=".75"/>
+</g>
+<!-- balcony -->
+<rect x="13" y="33.5" width="38" height="3.6" rx="1.8" fill="#f59e0b"/>
+<!-- cabin with the eye -->
+<rect x="16.5" y="19" width="31" height="15" rx="2.5" fill="#dfe8f3"/>
+<rect x="19.5" y="21.6" width="25" height="9.8" rx="4.9" fill="#0b1726"/>
+<path d="M21.8 26.5 C26 21.8 38 21.8 42.2 26.5 C38 31.2 26 31.2 21.8 26.5 Z" fill="#ffffff"/>
+<circle cx="32" cy="26.5" r="3.6" fill="#2b6cb0"/>
+<circle cx="32" cy="26.5" r="1.7" fill="#0b1726"/>
+<circle cx="33.2" cy="25.3" r=".8" fill="#ffffff"/>
+<!-- roof -->
+<path d="M14 19.5 L32 8 L50 19.5 Z" fill="#f59e0b"/>
+<circle cx="32" cy="8.6" r="1.6" fill="#fbbf24"/></g>
+<text x="86" y="47" font-family="Cantarell, 'DejaVu Sans', Arial, sans-serif" font-size="38" font-weight="700" letter-spacing="1.5" fill="#1d2430">SpyTower</text>
+<text x="88" y="66" font-family="Cantarell, 'DejaVu Sans', Arial, sans-serif" font-size="12.5" letter-spacing="1.2" fill="#5b6878">VIGILA TU SERVIDOR</text>
+</svg>

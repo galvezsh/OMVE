@@ -1,0 +1,27 @@
+version: "1.0"
+type: dashboard-widget
+data:
+  id: dbf8827d-3018-40ba-a23f-55993f7edef7
+  title: "SpyTower"
+  description: "SpyTower: server summary (texts in the server language). The state tile opens the SpyTower page."
+  type: grid
+  reloadPeriod: 10000
+  permissions:
+    role:
+    - admin
+  grid:
+    item:
+      content: '{{ short }}'
+      tooltip: '{{ detail }}'
+      url: '{{ url }}'
+      class: 'omv-text-center omv-text-nowrap {% if url %}omv-cursor-pointer {% endif %}{% if level == "ok" %}omv-background-color-pair-success{% elif level == "warn" or level == "high" %}omv-background-color-pair-warning{% elif level == "bad" %}omv-background-color-pair-error{% endif %}'
+    store:
+      proxy:
+        service: Omve
+        get:
+          method: getServer
+      filters:
+        - operator: ne
+          arg0:
+            prop: short
+          arg1: ""
