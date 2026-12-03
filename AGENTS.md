@@ -80,8 +80,11 @@ Each lib file starts with `# @file name.sh` and `# @brief one line`.
 ## Testing
 Test VM `omve-test` on the dev laptop (libvirt `qemu:///system`): 8 GiB RAM, 4 vCPU with
 host-passthrough (nested virt), UEFI without Secure Boot, system disk on USB bus (64 GiB),
-6 SATA disks of 16 GiB for two test pools (2x2 mirrors + 1 mirror), and a second USB disk of
-16 GiB (serial ESPEJO0001, boot order 2) as the system disk mirror (B8).
+6 SATA disks of 16 GiB for two test pools (2x2 mirrors + 1 mirror) that carry the real server's
+models and serial numbers (same /dev/disk/by-id names as the private profile; the 2 SSDs report
+"not rotational"), set by tmp/vm-disknames.sh (git-ignored: private serials; VM off; re-run after a
+snapshot revert, fulltest.sh does it), and a second USB disk of 16 GiB (serial ESPEJO0001, boot
+order 2) as the system disk mirror (B8).
 Take a libvirt snapshot before each stage test so it can be rolled back (VM shut off).
 shellcheck is not installed on the laptop: run it inside the VM (`apt install shellcheck`).
 Full test = revert snapshot `limpio-sin-extras`, copy repo to /root/omve + profile + secrets
