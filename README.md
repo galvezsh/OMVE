@@ -141,7 +141,7 @@ Blocks 4, 5 and 7 can be turned off in the profile (`docker: {enabled: false}`, 
 - The pools' hard disks spin down after 20 min idle (`spindown_minutes` on the pool; 0 = never;
   SSDs never). If the disk supports APM it is set in OMV (Storage → Disks); otherwise with
   hd-idle.
-- Weekly image of the system USB stick on the `use: backup` dataset (must be `mode: "0700"`: it
+- Weekly image of the system disk on the `use: backup` dataset (must be `mode: "0700"`: it
   holds the whole system) and a warning if OMV's e-mail is off.
 
 **7 · SpyTower, the dashboard**
