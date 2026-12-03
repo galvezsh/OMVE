@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# omve-mirror — keeps a second system disk as a bootable copy of the running system (OMVE Block 8).
+#   omve-mirror sync     copy the changes now (run by omve-mirror.timer every EVERY)
+#   omve-mirror status   print the last result (JSON)
+# Installed by `omve` (lib/mirror.sh). Config /etc/omve/mirror.conf (DISK, EVERY, WARN), written
+# by omve; result /var/lib/omve/mirror.json, read by SpyTower. It never partitions or formats:
+# the disk is prepared by `omve system-mirror`, and a sync only writes to partitions labelled by it.
+set -Eeuo pipefail
+export LC_ALL=C.UTF-8
+
+CONF=/etc/omve/mirror.conf
+STATUS=/var/lib/omve/mirror.json
+LOCK=/run/omve-mirror.lock
+WORK=/run/omve/mirror
+RSYNC_LOG=/run/omve/mirror-rsync.log
+ROOT_LABEL=omve-mirror
+ESP_LABEL=OMVE-ESP
+START=$(date +%s)
+DISK=""
+
+# @description Print a line; from a terminal it also goes to the journal (as a service, systemd
+#   already stores stdout under the tag omve-mirror).
+# @arg $@ string Message.
+say() { if [[ -t 1 ]]; then logger -t omve-mirror -- "$*"; fi; printf '%s\n' "$*"; }
+
+# @description Read one key of the config file (never sourced: it is data).
+# @arg $1 string Key (DISK, EVERY or WARN).
+# @stdout Its value.
+conf() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -n 1; }
+
+# @description Save the result for SpyTower; the last good sync is kept across failures.
+# @arg $1 string State: ok | syncing | failed | missing | not_prepared | booted_from_mirror | off.
+# @arg $2 string Error text (empty when none).
+# @arg $3 string Bytes changed by this sync (only with ok).
+# @arg $4 string Check: ok | failed | pending.
+status_write() {
+  local old tmp now
+  now=$(date +%s)
+  old=$(cat "$STATUS" 2>/dev/null || echo '{}')
+  jq -e . >/dev/null 2>&1 <<< "$old" || old='{}'
+  mkdir -p "$(dirname "$STATUS")"
+  tmp=$(mktemp "$STATUS.XXXX")
+  jq --arg disk "$DISK" --arg state "$1" --arg error "${2:-}" --arg changed "${3:-}" \
+     --arg check "${4:-pending}" --argjson now "$now" --argjson start "$START" '
+    .disk = $disk | .state = $state | .error = $error | .check = $check
+    | .last_try = (if $state == "syncing" then .last_try else $now end)
+    | if $state == "syncing" then .started = $start else . end
+    | if $state == "ok" then .last_ok = $now | .changed = ($changed | tonumber) | .duration = ($now - $start) else . end
+  ' <<< "$old" > "$tmp"
+  chmod 0644 "$tmp"
+  mv "$tmp" "$STATUS"
+}
+
+# @description Record a failed sync, tell the journal and stop.
+# @arg $1 string State (see status_write).
+# @arg $2 string What went wrong, in plain words.
+# @arg $3 string Check result (default failed).
+fail() {
+  status_write "$1" "$2" "" "${3:-failed}"
+  say "ERROR ($1): $2"
+  exit 1
+}
+
+# @description Unmount everything this run mounted (deepest first). Safe to call twice.
+cleanup() {
+  local m
+  for m in "$WORK/dst/sys" "$WORK/dst/proc" "$WORK/dst/dev" "$WORK/dst/boot/efi" "$WORK/dst" "$WORK/src"; do
+    if mountpoint -q "$m" 2>/dev/null; then umount "$m" 2>/dev/null || umount -l "$m" || true; fi
+  done
+  rm -f "$RSYNC_LOG"
+}
+
+# @description Unexpected error: record it with the line, so SpyTower shows it.
+# @arg $1 number Line number.
+on_error() { trap - ERR; fail failed "error inesperado en omve-mirror (línea $1)"; }
+
+# @description Partition N of a whole disk (sdb → sdb2, nvme0n1 → nvme0n1p2).
+# @arg $1 string Disk device (/dev/...).
+# @arg $2 number Partition number.
+# @stdout Partition device, empty if missing.
+part_of() { lsblk -lnpo NAME,PARTN "$1" | awk -v n="$2" '$2 == n {print $1; exit}'; }
+
+# @description Whole disk that holds the running root filesystem (e.g. sdg).
+root_disk() { lsblk -no PKNAME "$(findmnt -no SOURCE /)" | head -n 1; }
+
+# @description Check the copy is bootable on its own; prints what is wrong, nothing when fine.
+# @arg $1 string Root UUID of the main disk.
+# @arg $2 string Root UUID of the mirror.
+check_copy() {
+  local main="$1" mine="$2" d="$WORK/dst" k
+  grep -q "^UUID=${mine}[[:space:]]" "$d/etc/fstab" || echo "su fstab no monta su propio sistema"
+  ! grep -q "$main" "$d/etc/fstab" || echo "su fstab aún apunta al disco principal"
+  [[ -s "$d/boot/grub/grub.cfg" ]] && grep -q "$mine" "$d/boot/grub/grub.cfg" || echo "GRUB no apunta a su propio sistema"
+  ! grep -q "$main" "$d/boot/grub/grub.cfg" 2>/dev/null || echo "GRUB aún apunta al disco principal"
+  [[ -s "$d/boot/efi/EFI/BOOT/BOOTX64.EFI" ]] || echo "falta el cargador EFI (EFI/BOOT/BOOTX64.EFI)"
+  for k in "vmlinuz-$(uname -r)" "initrd.img-$(uname -r)"; do
+    cmp -s "/boot/$k" "$d/boot/$k" || echo "el kernel en uso no está bien copiado ($k)"
+  done
+}
+
+# @description Make the copy bootable: GRUB installed on its ESP (removable path, no NVRAM
+#   entry) and its grub.cfg generated for its own root, inside a chroot of the copy.
+install_grub() {
+  local m rc=0
+  for m in dev proc sys; do mount --bind "/$m" "$WORK/dst/$m" || return 1; done
+  # Called after ||, where set -e is off: every step checks its own status.
+  chroot "$WORK/dst" grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram >> "$RSYNC_LOG" 2>&1 || rc=1
+  (( rc )) || chroot "$WORK/dst" update-grub >> "$RSYNC_LOG" 2>&1 || rc=1
+  for m in sys proc dev; do umount "$WORK/dst/$m" || rc=1; done
+  return "$rc"
+}
+
+# @description One sync: checks, copy of the changes, own fstab and GRUB, check, result.
+cmd_sync() {
+  local link dev rootp esp main_uuid esp_uuid mine mine_esp rc changed boot_changed=0 fstab problems
+  exec 9> "$LOCK"
+  flock -n 9 || { echo "Ya hay una sincronización en marcha."; exit 0; }
+  DISK=$(conf DISK)
+  if [[ -z "$DISK" ]]; then status_write off "" "" pending; echo "Sin disco espejo configurado."; exit 0; fi
+  link="/dev/disk/by-id/$DISK"
+  [[ -e "$link" ]] || fail missing "el disco espejo no está conectado" pending
+  dev=$(readlink -f "$link")
+  [[ "$(lsblk -dno TYPE "$dev")" == "disk" ]] || fail failed "$DISK no es un disco entero"
+  [[ "$(basename "$dev")" != "$(root_disk)" ]] || \
+    fail booted_from_mirror "el servidor ha arrancado desde el disco espejo: el principal falló o no arrancó"
+  [[ -d /sys/firmware/efi ]] || fail failed "el servidor arranca en modo BIOS: el espejo necesita UEFI"
+  rootp=$(part_of "$dev" 2); esp=$(part_of "$dev" 1)
+  if [[ -z "$rootp" || -z "$esp" || "$(blkid -s LABEL -o value "$rootp")" != "$ROOT_LABEL" \
+        || "$(blkid -s TYPE -o value "$rootp")" != "ext4" || "$(blkid -s LABEL -o value "$esp")" != "$ESP_LABEL" ]]; then
+    fail not_prepared "el disco espejo no está preparado: ejecuta omve system-mirror"
+  fi
+  trap cleanup EXIT
+  trap 'on_error $LINENO' ERR
+  cleanup
+  [[ -z "$(lsblk -lno MOUNTPOINTS "$dev" | tr -d '[:space:]')" ]] || fail failed "una partición del disco espejo está montada en otro sitio"
+  status_write syncing "" "" pending
+
+  mkdir -p "$WORK/src" "$WORK/dst"
+  mount --bind / "$WORK/src"                  # the real disk, without writecache's RAM layers
+  mount -o remount,bind,ro "$WORK/src"
+  mount -o noatime "$rootp" "$WORK/dst"
+  [[ "$(findmnt -no SOURCE "$WORK/dst")" == "$rootp" ]] || fail failed "no se pudo montar el disco espejo"
+  rc=0
+  nice -n 10 ionice -c 3 rsync -aHAXx --numeric-ids --delete --stats -i \
+    --exclude=/etc/fstab --exclude=/boot/grub/grub.cfg --exclude='/boot/efi/*' --exclude=/lost+found \
+    "$WORK/src/" "$WORK/dst/" > "$RSYNC_LOG" 2>&1 || rc=$?
+  # 24 = some files vanished while copying (logs, temp files): the copy is still good.
+  (( rc == 0 || rc == 24 )) || fail failed "rsync falló (código $rc): $(grep -m1 -i 'error' "$RSYNC_LOG" || true)"
+  changed=$(sed -n 's/^Total transferred file size: \([0-9,.]*\).*/\1/p' "$RSYNC_LOG" | tr -d ',.')
+  if grep -Eq '^[^ ]+ +(boot/|etc/default/grub|etc/grub\.d/|usr/lib/grub/)' "$RSYNC_LOG"; then boot_changed=1; fi
+
+  # Its own fstab: the main one with the root and ESP UUIDs swapped for the mirror's.
+  main_uuid=$(findmnt -no UUID /); esp_uuid=$(findmnt -no UUID /boot/efi)
+  mine=$(blkid -s UUID -o value "$rootp"); mine_esp=$(blkid -s UUID -o value "$esp")
+  fstab=$(sed -e "s/$main_uuid/$mine/g" -e "s/$esp_uuid/$mine_esp/g" /etc/fstab)
+  if [[ "$(cat "$WORK/dst/etc/fstab" 2>/dev/null)" != "$fstab" ]]; then printf '%s\n' "$fstab" > "$WORK/dst/etc/fstab"; fi
+
+  mkdir -p "$WORK/dst/boot/efi"
+  mount "$esp" "$WORK/dst/boot/efi"
+  if (( boot_changed )) || [[ -n "$(check_copy "$main_uuid" "$mine" | grep -E 'GRUB|EFI' || true)" ]]; then
+    install_grub || fail failed "no se pudo instalar GRUB en el espejo: $(tail -n 2 "$RSYNC_LOG" | tr '\n' ' ')"
+  fi
+  problems=$(check_copy "$main_uuid" "$mine" | paste -sd ';' - | sed 's/;/; /g')
+  [[ -z "$problems" ]] || fail failed "comprobación fallida: $problems"
+  sync
+  status_write ok "" "${changed:-0}" ok
+  say "Espejo sincronizado: $(( ${changed:-0} / 1048576 )) MB cambiados en $(( $(date +%s) - START )) s, comprobación correcta"
+}
+
+case "${1:-}" in
+  sync) cmd_sync ;;
+  status) cat "$STATUS" 2>/dev/null || echo '{}' ;;
+  *) echo "Uso: omve-mirror sync | status" >&2; exit 2 ;;
+esac

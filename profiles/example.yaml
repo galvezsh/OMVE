@@ -15,6 +15,14 @@ smb:                               # account only for the shared folders (Samba)
   user: smbuser
   password: "another-password"
 
+# ---- System disk (Block 1 care, Block 8 mirror) ------------------------------------------
+system:
+  mirror:                          # a second system disk, always plugged, kept as a bootable copy
+    disk: usb-Brand_Model_SERIAL-0:0   # name from /dev/disk/by-id/ (it is ERASED the first time:
+                                   # you type the end of its serial number to confirm)
+    every: 1h                      # sync every 15m ... 24h (only the changes are written)
+    # warn: false                  # without a mirror: do not warn in SpyTower
+
 # ---- Block 3: storage -------------------------------------------------------------------
 pools:
   - name: tank                     # hard disks: big and slow (media, downloads, backups)

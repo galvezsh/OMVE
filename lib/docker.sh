@@ -130,7 +130,7 @@ clean_usb_docker_root() {
   [[ -d /var/lib/docker ]] || return 0
   if docker_root_empty; then
     run rm -rf /var/lib/docker
-    ok "Quitado /var/lib/docker vacío del USB"
+    ok "Quitado /var/lib/docker vacío del disco de sistema"
   else
     warn "/var/lib/docker tiene imágenes o contenedores: no se borra (muévelo a mano si hace falta)"
   fi
@@ -144,7 +144,7 @@ park_docker() {
     if systemctl is-enabled --quiet "$unit" 2>/dev/null; then run systemctl disable "$unit"; fi
   done
   clean_usb_docker_root
-  warn "El perfil no tiene un dataset 'use: docker-data': Docker queda parado para no escribir en el USB"
+  warn "El perfil no tiene un dataset 'use: docker-data': Docker queda parado para no escribir en el disco de sistema"
 }
 
 # @description Enable and (re)start Docker with its data on the pool, then check where it writes.

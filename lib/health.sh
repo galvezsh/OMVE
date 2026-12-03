@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # @file health.sh
-# @brief Block 6: SMART, scrubs, snapshots, disk spin-down (APM or hd-idle), system USB image and the mail check.
+# @brief Block 6: SMART, scrubs, snapshots, disk spin-down (APM or hd-idle), system disk image and the mail check.
 # @description
 #   Everything is configured the OMV way (Smart, Zfs and Backup RPCs) so it shows in the web UI,
 #   and each job is tagged "OMVE" in its comment so re-runs find it instead of duplicating it.
@@ -182,11 +182,11 @@ setup_spindown() {
   ok "hd-idle: los discos sin APM se paran tras su tiempo sin uso"
 }
 
-# @description Weekly image of the system USB with the backup plugin on the `use: backup` dataset.
+# @description Weekly image of the system disk with the backup plugin on the `use: backup` dataset.
 setup_system_backup() {
   local share uuid cfg want unit=/etc/systemd/system/omve-sysbackup
   share=$(dataset_share_for backup)
-  [[ -n "$share" ]] || { warn "Sin dataset 'use: backup': no se programa la copia del USB del sistema"; return 0; }
+  [[ -n "$share" ]] || { warn "Sin dataset 'use: backup': no se programa la copia del disco de sistema"; return 0; }
   uuid=$(share_uuid "$share"); [[ -n "$uuid" ]] || die "No existe la carpeta compartida '$share' para las copias"
   ensure_packages openmediavault-backup
   cfg=$(omv_rpc Backup get)
@@ -202,8 +202,8 @@ setup_system_backup() {
     "OnCalendar=Sun *-*-* 05:00" "Persistent=true" "RandomizedDelaySec=15min" "[Install]" "WantedBy=timers.target" > "$unit.timer"
   run systemctl daemon-reload
   run systemctl enable --now omve-sysbackup.timer
-  ok "Copia del USB del sistema: semanal en '$share', se guardan $(jq -r '.keep' <<< "$want")"
-  info "Para preparar el USB de reserva: web de OMV → Sistema → Backup → Recovery USB."
+  ok "Imagen del disco de sistema: semanal en '$share', se guardan $(jq -r '.keep' <<< "$want")"
+  info "Para preparar un USB de rescate: web de OMV → Sistema → Backup → Recovery USB."
 }
 
 # @description E-mail for alerts from the profile's `mail:` (Gmail by default: only `to` and the

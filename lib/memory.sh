@@ -29,9 +29,9 @@ system_disk_swap_parts() {
   lsblk -lnpo NAME,FSTYPE "/dev/$(system_disk)" | awk '$2 == "swap" {print $1}'
 }
 
-# @description On USB: turn off disk swap on the system disk for good (AC20). Three things activate it:
+# @description Turn off disk swap on the system disk for good (AC20): ZRAM is the swap. Three things activate it:
 #   fstab, systemd-gpt-auto-generator (GPT swap type) and the initramfs RESUME setting.
-disable_usb_swap() {
+disable_disk_swap() {
   local dev uuid disk partn attrs found=0
   disk="/dev/$(system_disk)"
   for dev in $(system_disk_swap_parts); do
@@ -41,10 +41,10 @@ disable_usb_swap() {
     if grep -q "^$dev " <<< "$(cat /proc/swaps)"; then run swapoff "$dev"; fi
     # fstab: comment the line out.
     if [[ -n "$uuid" ]] && grep -q "^UUID=${uuid}[[:space:]]" /etc/fstab; then
-      sed -i "s|^\(UUID=${uuid}[[:space:]].*\)$|# omve: swap del USB desactivada\n# \1|" /etc/fstab
+      sed -i "s|^\(UUID=${uuid}[[:space:]].*\)$|# omve: swap del disco de sistema desactivada\n# \1|" /etc/fstab
     fi
     if grep -q "^${dev}[[:space:]]" /etc/fstab; then
-      sed -i "s|^\(${dev}[[:space:]].*\)$|# omve: swap del USB desactivada\n# \1|" /etc/fstab
+      sed -i "s|^\(${dev}[[:space:]].*\)$|# omve: swap del disco de sistema desactivada\n# \1|" /etc/fstab
     fi
     # GPT attribute 63 (no-auto): systemd-gpt-auto-generator then ignores the partition.
     attrs=$(sfdisk --part-attrs "$disk" "$partn" 2>/dev/null || true)
@@ -56,7 +56,7 @@ disable_usb_swap() {
       printf 'RESUME=none\n' > /etc/initramfs-tools/conf.d/resume
       run update-initramfs -u -k all
     fi
-    ok "Swap del USB ($dev) desactivada para siempre (fstab, GPT no-auto, RESUME); la partición se conserva"
+    ok "Swap del disco de sistema ($dev) desactivada para siempre (fstab, GPT no-auto, RESUME); la partición se conserva"
   done
-  (( found )) || ok "No hay swap en el USB"
+  (( found )) || ok "No hay swap en el disco de sistema"
 }

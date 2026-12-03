@@ -20,14 +20,9 @@ system_disk() {
 # @description Transport of the system disk (usb, sata, nvme...).
 system_disk_tran() { lsblk -dno TRAN "/dev/$(system_disk)" 2>/dev/null | tr -d ' '; }
 
-# @description True when USB care must be applied (config or auto-detection).
-usb_care_enabled() {
-  case "$OMVE_USB_CARE" in
-    yes) return 0 ;;
-    no)  return 1 ;;
-    *)   [[ "$(system_disk_tran)" == "usb" ]] ;;
-  esac
-}
+# @description True when the low-write care of the system disk must be applied (profile
+#   system.care, any kind of disk: USB, SSD, NVMe or HDD).
+care_enabled() { [[ "$OMVE_SYS_CARE" == "true" ]]; }
 
 # @description True if the URL answers at all (any HTTP status). wget: curl is not on a fresh OMV.
 # @arg $1 string URL.
@@ -96,14 +91,14 @@ check_internet() {
   (( bad )) || ok "Acceso a los repositorios (Debian, OMV, omv-extras, Proxmox, Docker)"
 }
 
-# @description AC8: report where the system lives and whether USB care applies.
+# @description AC8: report where the system lives and whether the disk care applies.
 check_system_disk() {
   local disk tran
   disk=$(system_disk); tran=$(system_disk_tran)
-  if usb_care_enabled; then
-    ok "Sistema en /dev/$disk ($tran): se aplicarán los cuidados para USB"
+  if care_enabled; then
+    ok "Sistema en /dev/$disk (${tran:-desconocido}): se aplicarán los cuidados para escribir poco"
   else
-    ok "Sistema en /dev/$disk (${tran:-desconocido}): sin cuidados para USB"
+    ok "Sistema en /dev/$disk (${tran:-desconocido}): sin cuidados (system.care: false)"
   fi
 }
 

@@ -1,0 +1,7 @@
+- [x] T1: Profile `system:` + checks + config vars (AC1). Check: profile_check on example/defaults/bad values.
+- [x] T2: Care on any system disk (AC2). Check: shellcheck; VM install path unchanged on USB.
+- [x] T3: sbin/omve-mirror sync/status (AC6-AC8). Check: VM with a second USB disk.
+- [x] T4: lib/mirror.sh + `omve system-mirror` + Block 8 in install (AC3-AC5, AC9). Check: VM.
+- [ ] T5: SpyTower card, issues, i18n, Autoarranque, Discos header (AC10-AC12). Check: test-lang + VM page.
+- [ ] T6: Failure tests on the VM: mirror unplugged, sync error, boot from the mirror (AC8, AC11).
+- [ ] T7: Docs (README, AGENTS, CONTEXT), commit.

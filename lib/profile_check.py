@@ -66,7 +66,7 @@ def check_bool(v, what):
 
 
 def check_base(c):
-    """System, memory, USB and account settings."""
+    """System, memory and system disk settings."""
     k = (c.get("kernel") or {}).get("pve_version") or ""
     if k and not re.match(r"^[6-9]\.[0-9]{1,2}$", str(k)):
         err(f"kernel.pve_version: versión no válida {k!r} (ejemplo: 6.17)")
@@ -80,12 +80,14 @@ def check_base(c):
         err("memory.arc_max_gib: número entero de GiB (o null)")
     if not is_int(mem.get("zram_percent", 50), 1, 200):
         err("memory.zram_percent: entero entre 1 y 200")
-    usb = c.get("usb") or {}
-    if usb.get("care", "auto") not in ("auto", "yes", "no"):
-        err("usb.care: debe ser auto, yes o no")
-    if not re.match(r"^[0-9]{1,5}[KMG]$", str(usb.get("journal_max", "64M"))):
-        err("usb.journal_max: tamaño como 64M")
-    check_bool(usb.get("writecache_flush_daily"), "usb.writecache_flush_daily")
+    if "usb" in c:
+        err("usb: ahora se llama system (care: true/false, journal_max, writecache_flush_daily)")
+    sysd = c.get("system") or {}
+    check_bool(sysd.get("care"), "system.care")
+    if not re.match(r"^[0-9]{1,5}[KMG]$", str(sysd.get("journal_max", "64M"))):
+        err("system.journal_max: tamaño como 64M")
+    check_bool(sysd.get("writecache_flush_daily"), "system.writecache_flush_daily")
+    check_mirror(c, sysd.get("mirror") or {})
     port = (c.get("ssh") or {}).get("port", 22)
     if not is_int(port, 1, 65535):
         err("ssh.port: entero entre 1 y 65535")
@@ -94,8 +96,26 @@ def check_base(c):
     langs = ("auto", "es", "en", "pt", "fr", "de", "it")
     if c.get("language", "auto") not in langs:
         err("language: auto, es, en, pt, fr, de o it")
-    if (c.get("banner") or {}).get("language", "auto") not in langs:   # old name, still accepted
-        err("banner.language: auto, es, en, pt, fr, de o it")
+
+
+def every_minutes(v):
+    """Minutes of an interval like 15m or 1h (None when the format is wrong)."""
+    m = re.match(r"^([0-9]{1,4})([mh])$", str(v))
+    return None if not m else int(m.group(1)) * (60 if m.group(2) == "h" else 1)
+
+
+def check_mirror(c, m):
+    """system.mirror: a by-id disk name (or null) that is not in a pool, the interval, warn."""
+    disk = m.get("disk")
+    if disk is not None and check_re(DISK, disk, "system.mirror.disk"):
+        for p in c.get("pools") or []:
+            for vdev in (p or {}).get("create") or []:
+                if isinstance(vdev, dict) and any(disk in (d or []) for d in vdev.values()):
+                    err(f"system.mirror.disk: {disk} ya está en el pool {p.get('name')}")
+    mins = every_minutes(m.get("every", "1h"))
+    if mins is None or not 15 <= mins <= 1440:
+        err("system.mirror.every: entre 15m y 24h (ejemplos: 30m, 1h, 6h)")
+    check_bool(m.get("warn"), "system.mirror.warn")
 
 
 def check_accounts(c):

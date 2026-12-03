@@ -15,10 +15,14 @@ memory:
   arc_max_gib: null        # ZFS ARC limit in GiB; null = half of the RAM, rounded
   zram_percent: 50         # ZRAM swap size, % of the RAM
 
-usb:
-  care: auto               # writecache, no disk swap, noatime, journal cap: auto | yes | no
+system:                    # the disk OMV boots from (USB stick, SSD, NVMe or HDD)
+  care: true               # fewer writes: writecache, no disk swap, noatime, journal cap
   journal_max: 64M
   writecache_flush_daily: true
+  mirror:                  # Block 8: a second system disk kept as a bootable copy
+    disk: null             # name in /dev/disk/by-id; null = no mirror
+    every: 1h              # how often it is synced: 15m to 24h
+    warn: true             # SpyTower warns while there is no mirror
 
 admin:                     # human administrator: SSH keys only, sudo with password, OMV web
   user: sysadmin

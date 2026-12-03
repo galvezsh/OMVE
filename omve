@@ -6,12 +6,12 @@ export LC_ALL=C.UTF-8     # tools' output (virsh, sshd, zpool...) is parsed: nev
 umask 022
 
 OMVE_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-OMVE_VERSION="0.10.0"
+OMVE_VERSION="0.11.0"
 OMVE_REBOOT=0
 OMVE_REBOOT_ADVISED=0
 OMVE_PROFILE_ARG=""
 
-for f in common config preflight kernel zfs packages memory usb identity ssh banner storage docker virt health dashboard; do
+for f in common config preflight kernel zfs packages memory sysdisk identity ssh banner storage docker virt health dashboard mirror; do
   # shellcheck disable=SC1090
   . "$OMVE_DIR/lib/$f.sh"
 done
@@ -27,11 +27,13 @@ Uso: omve <orden> [opciones]
   install     Ejecuta la siguiente fase pendiente (se puede repetir sin riesgo).
   status      Muestra las comprobaciones y el estado sin cambiar nada.
   storage     Solo el bloque 3 (pools, datasets, carpetas compartidas, Samba) según el perfil.
-  health      Solo el bloque 6 (SMART, scrubs, snapshots, parada de discos, copia del USB).
+  health      Solo el bloque 6 (SMART, scrubs, snapshots, parada de discos, copia del disco de sistema).
+  system-mirror
+              Solo el bloque 8: prepara el disco espejo del perfil y lo mantiene copiado.
 
 Opciones:
   --reboot    Reinicia solo cuando haga falta, sin preguntar.
-  --dry-run   Bloque 3 (storage): enseña lo que haría sin cambiar nada.
+  --dry-run   Bloques 3 y 8 (storage, system-mirror): enseña lo que haría sin cambiar nada.
   --profile PERFIL
               Tu perfil: un archivo .yaml (o la carpeta que contiene perfil.yaml).
               Se recuerda para las fases siguientes.
@@ -59,7 +61,7 @@ maybe_reboot() {
 # @arg $1 string Config key of the block: docker | virtualization | dashboard.
 block_enabled() { [[ "$(cfg ".$1.enabled" true)" == "true" ]]; }
 
-# @description Block 1 (second half, after the reboot): kernels, ZFS, memory, tools, USB care.
+# @description Block 1 (second half, after the reboot): kernels, ZFS, memory, tools, disk care.
 stage2() {
   stage2_kernel
   setup_zfs
@@ -67,17 +69,17 @@ stage2() {
   install_plugins
   install_tools
   setup_zram
-  usb_care
+  system_disk_care
   state_set STAGE2_DONE 1
   title "Bloque 1 terminado: sistema base"
-  ok "Kernel $(uname -r), ZFS $(cat /sys/module/zfs/version), memoria y USB listos"
+  ok "Kernel $(uname -r), ZFS $(cat /sys/module/zfs/version), memoria y disco de sistema listos"
   run_blocks
   if (( OMVE_REBOOT_ADVISED )); then
     maybe_reboot "Hace falta un reinicio para activar writecache."
   fi
 }
 
-# @description Blocks 2 to 7, in order; optional ones can be turned off in the profile.
+# @description Blocks 2 to 8, in order; optional ones can be turned off in the profile.
 run_blocks() {
   setup_identity; setup_ssh; setup_banner
   state_set BLOCK2_DONE 1
@@ -105,6 +107,8 @@ run_blocks() {
     setup_dashboard; state_set BLOCK7_DONE 1
     title "Bloque 7 terminado: panel SpyTower"
   fi
+  setup_system_mirror; state_set BLOCK8_DONE 1
+  title "Bloque 8 terminado: espejo del disco de sistema"
 }
 
 # @description Common start of every changing command: root, private log, one run at a time.
@@ -134,6 +138,15 @@ cmd_health() {
   state_set BLOCK6_DONE 1
 }
 
+# @description system-mirror: run only Block 8 (needs Block 1 done).
+cmd_system_mirror() {
+  start_run system-mirror
+  load_configuration remember
+  [[ "$(state_get STAGE2_DONE)" == "1" ]] || die "Primero termina el bloque 1 (omve install)"
+  setup_system_mirror
+  (( OMVE_DRY_RUN )) || state_set BLOCK8_DONE 1
+}
+
 # @description Load the configuration: --profile, else the profile remembered from a previous run.
 #   Only commands that change the server remember the profile ("status" changes nothing).
 # @arg $1 string "remember" to save the profile path for later runs.
@@ -141,7 +154,6 @@ load_configuration() {
   local dir="$OMVE_PROFILE_ARG"
   if [[ -z "$dir" ]]; then
     dir=$(state_get PROFILE)
-    [[ -z "$dir" ]] && dir=$(state_get PROFILE_DIR)   # remembered by OMVE before 0.10
     [[ -z "$dir" || -e "$dir" ]] || die "El perfil recordado ya no existe ($dir): indícalo con --profile"
   fi
   config_load "$dir"
@@ -192,8 +204,9 @@ cmd_status() {
   if [[ -r /sys/module/zfs/parameters/zfs_arc_max ]]; then
     ok "ZFS $(cat /sys/module/zfs/version), ARC máx $(( $(cat /sys/module/zfs/parameters/zfs_arc_max) / 1073741824 )) GiB"
   else warn "Módulo ZFS no cargado"; fi
+  if [[ -x /usr/local/sbin/omve-mirror ]]; then info "Espejo: $(/usr/local/sbin/omve-mirror status | jq -c '{state, last_ok, check, error}')"; fi
   info "Swap: $(swapon --show=NAME,SIZE,PRIO --noheadings | tr -s ' ' | paste -sd ';' -)"
-  info "Fases: 1=$(state_get STAGE1_DONE) 2=$(state_get STAGE2_DONE) · bloque 2=$(state_get BLOCK2_DONE) · claves SSH confirmadas=$(state_get SSH_KEYS_CONFIRMED) · bloques 3-7=$(for b in 3 4 5 6 7; do printf '%s' "$(state_get BLOCK${b}_DONE)"; [[ $b == 7 ]] || printf '·'; done)"
+  info "Fases: 1=$(state_get STAGE1_DONE) 2=$(state_get STAGE2_DONE) · bloque 2=$(state_get BLOCK2_DONE) · claves SSH confirmadas=$(state_get SSH_KEYS_CONFIRMED) · bloques 3-8=$(for b in 3 4 5 6 7 8; do printf '%s' "$(state_get BLOCK${b}_DONE)"; [[ $b == 8 ]] || printf '·'; done)"
 }
 
 # @description Entry point: parse the command and its options, then run it.
@@ -219,6 +232,7 @@ main() {
     status) cmd_status ;;
     storage) cmd_storage ;;
     health) cmd_health ;;
+    system-mirror) cmd_system_mirror ;;
     -h|--help|"") usage ;;
     *) usage; die "Orden desconocida: $cmd" ;;
   esac

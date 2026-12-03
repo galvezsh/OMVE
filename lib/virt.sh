@@ -56,7 +56,7 @@ setup_virtualization() {
   if [[ -n "$mp" ]]; then
     ensure_vm_pool "$mp"
   else
-    warn "El perfil no tiene un dataset 'use: vms': los discos de las VMs irían al USB si no eliges otro almacén"
+    warn "El perfil no tiene un dataset 'use: vms': los discos de las VMs irían al disco de sistema si no eliges otro almacén"
   fi
   omv_apply
 }

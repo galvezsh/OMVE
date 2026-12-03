@@ -156,13 +156,12 @@ banner_logo_ansi() {
   }'
 }
 
-# @description Banner language: "language" in the profile (old name banner.language), or with "auto" the server's
+# @description Banner language: "language" in the profile, or with "auto" the server's
 #   locale (/etc/default/locale). Languages without labels fall back to English.
 # @stdout Two-letter code: es, en, pt, fr, de or it.
 banner_language() {
   local lang
   lang=$(cfg '.language' auto)
-  [[ "$lang" == "auto" ]] && lang=$(cfg '.banner.language' auto)   # old name, still accepted
   if [[ "$lang" == "auto" ]]; then
     lang=$(sed -n 's/^LANG=["'\'']\{0,1\}\([a-z]\{2\}\).*/\1/p' /etc/default/locale 2>/dev/null | head -n1)
   fi

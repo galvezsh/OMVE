@@ -1,6 +1,7 @@
 # shellcheck shell=bash
-# @file usb.sh
-# @brief Care for a system installed on a USB stick: fewer writes and a portable boot path.
+# @file sysdisk.sh
+# @brief Care for the system disk (USB stick, SSD, NVMe or HDD): fewer writes and a portable
+#   boot path. Fewer writes also let a hard disk stay stopped longer.
 
 OMVE_JOURNALD_CONF="/etc/systemd/journald.conf.d/60-omve.conf"
 
@@ -49,7 +50,7 @@ setup_journald() {
   ok "Diario del sistema limitado a $OMVE_JOURNAL_MAX"
 }
 
-# @description Keep the removable EFI boot path so a cloned USB boots anywhere (AC23).
+# @description Keep the removable EFI boot path so a copy of the disk boots anywhere (AC23).
 setup_efi_removable() {
   if [[ ! -d /sys/firmware/efi ]]; then
     warn "Arranque BIOS/legacy: no aplica la ruta EFI extraíble"
@@ -66,15 +67,15 @@ setup_efi_removable() {
   fi
 }
 
-# @description Apply every USB care step, or explain why not.
-usb_care() {
-  title "Cuidados para el USB"
-  if ! usb_care_enabled; then
-    ok "El sistema no está en un USB: se mantiene la swap del disco (por debajo de ZRAM)"
+# @description Apply every care step for the system disk, or explain why not.
+system_disk_care() {
+  title "Cuidados para el disco de sistema"
+  if ! care_enabled; then
+    ok "system.care: false: el disco de sistema se deja como lo instaló OMV"
     return 0
   fi
   setup_writecache
-  disable_usb_swap
+  disable_disk_swap
   setup_noatime
   setup_journald
   setup_efi_removable
