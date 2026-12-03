@@ -267,6 +267,23 @@ smb_enable() {
     omv_rpc SMB setSettings "$(jq -c '.enable = true' <<< "$s")" >/dev/null
     ok "Samba activado"
   else ok "Samba activo"; fi
+  smb_auth_audit
+}
+
+# @description Make Samba log failed logins (user + IP) for SpyTower "Eventos": OMV's log
+#   levels never include them, so `log level = <OMV level> auth_audit:2` is added to the Samba
+#   extra options (the user's own lines are kept). Only when no auth_audit is there yet.
+smb_auth_audit() {
+  local s x
+  s=$(omv_rpc SMB getSettings)
+  x=$(jq -r '.extraoptions // ""' <<< "$s")
+  if [[ "$x" == *auth_audit* ]]; then
+    ok "Samba: registra los inicios de sesión fallidos"
+    return 0
+  fi
+  omv_rpc SMB setSettings "$(jq -c '.extraoptions = ((if (.extraoptions // "") == "" then "" else .extraoptions + "\n" end)
+      + "log level = \(.loglevel // 0) auth_audit:2")' <<< "$s")" >/dev/null
+  ok "Samba: ahora registra los inicios de sesión fallidos (para Eventos)"
 }
 
 # @description Block 3 entry point: pools, datasets, OMV shares and Samba from the profile.

@@ -27,30 +27,39 @@ send() {
   logger -t omve-alert "enviado: $1"
 }
 
-# Self-healing: containers marked as essential (label omve.critical or the star in SpyTower) that
-# Docker reports unhealthy (their health check failed several times in a row) are restarted, at
-# most once every AUTOHEAL_MINUTES each. Docker never restarts an unhealthy container by itself
-# (e.g. a hung Pi-hole stays hung). The new start time is checked; else stop + start.
-AUTOHEAL_MINUTES=${AUTOHEAL_MINUTES:-10}
-HEAL=/var/lib/omve/autoheal.json
+# One structured journal entry that omve-events turns into a SpyTower event.
+# ev TYPE OBJECT VALUES_JSON MESSAGE (newlines in the message become spaces).
+ev() {
+  printf 'MESSAGE=%s\nSYSLOG_IDENTIFIER=omve-alert\nOMVE_EVENT=%s\nOMVE_OBJ=%s\nOMVE_V=%s\n' \
+    "${4//$'\n'/ }" "$1" "$2" "$3" | logger --journald
+}
+
+# Critical restarts: containers marked as essential (label omve.critical or the star in
+# SpyTower) that Docker reports unhealthy (their health check failed several times in a row) are
+# restarted, at most once every RESTART_MINUTES each. Docker never restarts an unhealthy
+# container by itself (e.g. a hung Pi-hole stays hung). The new start time is checked; else
+# stop + start.
+RESTART_MINUTES=${RESTART_MINUTES:-10}
+DONE=/var/lib/omve/critical-restarts.json
 if systemctl is-active --quiet docker; then
-  mkdir -p "$(dirname "$HEAL")"
-  [ -s "$HEAL" ] || echo '{}' > "$HEAL"
+  mkdir -p "$(dirname "$DONE")"
+  [ -s "$DONE" ] || echo '{}' > "$DONE"
   while read -r name; do
     [ -n "$name" ] || continue
-    last=$(jq -r --arg n "$name" '.[$n] // 0' "$HEAL")
-    (( $(date +%s) - last >= AUTOHEAL_MINUTES * 60 )) || continue
+    last=$(jq -r --arg n "$name" '.[$n] // 0' "$DONE")
+    (( $(date +%s) - last >= RESTART_MINUTES * 60 )) || continue
     before=$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null)
     docker restart -t 15 "$name" >/dev/null 2>&1
     if [ "$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null)" = "$before" ]; then
       docker stop -t 15 "$name" >/dev/null 2>&1; docker start "$name" >/dev/null 2>&1
     fi
+    v=$(jq -nc --arg n "$name" '{name: $n}')
     if [ "$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null)" != "$before" ]; then
-      logger -t omve-alert "autoheal: reiniciado $name (imprescindible y enfermo)"
+      ev ct_restart_crit "$name" "$v" "critical restart: $name (essential and unhealthy)"
     else
-      logger -t omve-alert "autoheal: no se pudo reiniciar $name"
+      ev ct_restart_crit_fail "$name" "$v" "critical restart failed: $name"
     fi
-    jq --arg n "$name" --argjson t "$(date +%s)" '.[$n] = $t' "$HEAL" > "$HEAL.tmp" && mv "$HEAL.tmp" "$HEAL"
+    jq --arg n "$name" --argjson t "$(date +%s)" '.[$n] = $t' "$DONE" > "$DONE.tmp" && mv "$DONE.tmp" "$DONE"
   done < <(omv-rpc -u admin Omve getContainers 2>/dev/null \
              | jq -r '.[]? | select(.critical and .state == "running" and .health == "unhealthy") | .name')
 fi
@@ -69,6 +78,7 @@ while IFS=$'\t' read -r id text; do
   last=$(jq -r --arg id "$id" '.[$id].sent // empty' <<< "$state")
   if [ -z "$first" ]; then
     new+="🔴 $text"$'\n'
+    ev alert_new "$id" "$(jq -nc --arg t "$text" '{text: $t}')" "red alert: $text"
     state=$(jq --arg id "$id" --arg t "$text" --argjson n "$now" '.[$id] = {first: $n, sent: $n, text: $t}' <<< "$state")
   elif (( now - last >= REMIND_HOURS * 3600 )); then
     remind+="🔴 $text ($(t mail_since date "$(date -d "@$first" '+%d/%m %H:%M')"))"$'\n'
@@ -81,6 +91,7 @@ current=$(jq -c '[.issues[].id]' <<< "$data")
 while IFS=$'\t' read -r id text; do
   [ -z "$id" ] && continue
   fixed+="✅ $text"$'\n'
+  ev alert_fixed "$id" "$(jq -nc --arg t "$text" '{text: $t}')" "red alert resolved: $text"
   state=$(jq --arg id "$id" 'del(.[$id])' <<< "$state")
 done < <(jq -r --argjson cur "$current" 'to_entries[] | select(.key as $k | $cur | index($k) | not) | [.key, .value.text] | @tsv' <<< "$state")
 

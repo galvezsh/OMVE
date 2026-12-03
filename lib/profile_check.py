@@ -28,7 +28,7 @@ HOST = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?$")
 # are left out on purpose: add them by hand later with `zpool add` if ever needed.
 VDEV_TYPES = {"stripe": 1, "mirror": 2, "raidz": 2, "raidz1": 2, "raidz2": 3, "raidz3": 4}
 EXTRA_VDEVS = {"cache", "log", "special", "spare", "dedup"}
-USES = {"compose", "docker-data", "vms", "backup"}
+USES = {"compose", "docker-data", "vms", "backup", "events"}
 SNAP_UNITS = {"hourly", "daily", "weekly", "monthly"}
 
 errors = []
@@ -247,15 +247,30 @@ def check_datasets(c):
                 err(f"{path}: snapshots.{k} no existe (hourly, daily, weekly, monthly)")
             elif not is_int(v, 1, 1000):
                 err(f"{path}: snapshots.{k} es cuántas se guardan (entero)")
-    if uses.get("backup"):
-        mode = str(next(d for d in c["datasets"] if d.get("path") == uses["backup"]).get("owner", {}).get("mode", ""))
-        if mode not in ("700", "0700"):
-            err(f"{uses['backup']}: el dataset de copias debe tener owner.mode \"0700\" (guarda todo el sistema)")
+    for u, why in (("backup", "de copias debe tener owner.mode \"0700\" (guarda todo el sistema)"),
+                   ("events", "de eventos debe tener owner.mode \"0700\" (guarda usuarios e IPs)")):
+        if uses.get(u):
+            mode = str(next(d for d in c["datasets"] if d.get("path") == uses[u]).get("owner", {}).get("mode", ""))
+            if mode not in ("700", "0700"):
+                err(f"{uses[u]}: el dataset {why}")
     sb = (c.get("health") or {}).get("system_backup") or {}
     if sb.get("method", "dd") not in ("dd", "ddfull", "fsarchiver", "borg", "rsync"):
         err("health.system_backup.method: dd, ddfull, fsarchiver, borg o rsync")
     if not is_int(sb.get("keep", 4), 1, 100):
         err("health.system_backup.keep: cuántas copias se guardan (entero)")
+
+
+def check_events(c):
+    """events: how many months of SpyTower events are kept."""
+    ev = c.get("events") or {}
+    if not isinstance(ev, dict):
+        err("events: debe ser un mapa (keep_months)")
+        return
+    for k in ev:
+        if k != "keep_months":
+            err(f"events.{k} no existe (solo keep_months)")
+    if not is_int(ev.get("keep_months", 12), 1, 120):
+        err("events.keep_months: meses que se guardan, entero entre 1 y 120")
 
 
 def check_mail(c):
@@ -285,6 +300,7 @@ def main():
     check_accounts(c)
     check_pools(c)
     check_datasets(c)
+    check_events(c)
     check_mail(c)
     for e in errors:
         print(f"  - {e}")

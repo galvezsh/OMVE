@@ -1,9 +1,9 @@
 Package: openmediavault-omve
-Version: 0.18.0
+Version: 0.19.0
 Architecture: all
 Section: net
 Priority: optional
-Depends: openmediavault (>= 8), jq, bsd-mailx, smartmontools, rrdtool
+Depends: openmediavault (>= 8), jq, bsd-mailx, smartmontools, rrdtool, python3
 Maintainer: OMVE <omve@localhost>
 Description: OMVE dashboard for openmediavault
  Clear, colour-coded dashboard cards for an always-on OMV server: server state with

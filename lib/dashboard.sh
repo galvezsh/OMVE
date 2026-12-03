@@ -17,10 +17,29 @@ write_language() {
   ok "Idioma de los correos y tarjetas de SpyTower: $lang"
 }
 
+# @description Where SpyTower keeps its event history (/etc/omve/events.conf, read by
+#   omve-events): the mountpoint of the `use: events` dataset and how many months are kept.
+#   Without that dataset events stay in a small spool on the system disk.
+write_events_conf() {
+  local dir want
+  dir=$(dataset_mount_for events)
+  want=$(printf 'DIR=%s\nKEEP_MONTHS=%s\n' "$dir" "$(cfg '.events.keep_months' 12)")
+  if [[ "$(cat /etc/omve/events.conf 2>/dev/null)" != "$want" ]]; then
+    mkdir -p /etc/omve
+    printf '%s\n' "$want" > /etc/omve/events.conf
+  fi
+  if [[ -n "$dir" ]]; then
+    ok "Eventos de SpyTower: en $dir, se guardan $(cfg '.events.keep_months' 12) meses"
+  else
+    warn "Sin dataset 'use: events': los eventos de SpyTower se guardan en el disco de sistema (poco espacio)"
+  fi
+}
+
 # @description Build the plugin package from the repo and install it if its version is new.
 setup_dashboard() {
   title "Bloque 7: panel SpyTower"
   write_language
+  write_events_conf
   local src="$OMVE_DIR/plugin/openmediavault-omve" ver cur deb
   [[ -f "$src/DEBIAN/control" ]] || { warn "No está la carpeta plugin/ en $OMVE_DIR: se omite el panel"; return 0; }
   ver=$(sed -n 's/^Version: //p' "$src/DEBIAN/control")

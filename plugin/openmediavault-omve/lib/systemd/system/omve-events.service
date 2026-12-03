@@ -1,0 +1,9 @@
+[Unit]
+Description=OMVE: collect SpyTower events (logins, containers, system)
+After=openmediavault-engined.service docker.service libvirtd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/omve-events
+Nice=10
+IOSchedulingClass=idle

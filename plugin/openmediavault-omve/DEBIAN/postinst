@@ -14,6 +14,11 @@ case "$1" in
         # SMART readings for the "Discos" view (every 30 min; a first reading right now).
         systemctl enable --now omve-smart.timer >/dev/null 2>&1 || true
         systemctl start --no-block omve-smart.service >/dev/null 2>&1 || true
+        # Event history for the "Eventos" view (every minute; a first run right now).
+        systemctl enable --now omve-events.timer >/dev/null 2>&1 || true
+        systemctl start --no-block omve-events.service >/dev/null 2>&1 || true
+        # 0.19: "autoheal" became the critical restarts of omve-alert.
+        rm -f /var/lib/omve/autoheal.json
         # The power estimate of 0.12 was dropped (not precise enough): remove its leftovers.
         systemctl disable --now omve-power.timer >/dev/null 2>&1 || true
         rm -rf /var/lib/rrdcached/db/omve /etc/omve/power.json /run/omve/power.json /run/omve/rapl.state /run/omve/cpustat.state

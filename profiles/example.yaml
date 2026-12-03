@@ -69,6 +69,9 @@ datasets:
   - path: flash/vms
     use: vms                       # libvirt storage for VM disks
     properties: {recordsize: 64K}
+  - path: flash/events
+    use: events                    # SpyTower "Eventos" history (logins, crashes, updates...)
+    owner: {mode: "0700"}          # holds user names and IPs: root only
 
 # ---- Block 6: e-mail for alerts (Gmail: just these two lines) ---------------------------
 mail:
@@ -88,3 +91,4 @@ mail:
 # docker: {enabled: true}
 # virtualization: {enabled: true, shutdown_timeout: 60}   # seconds a VM gets at power-off
 # dashboard: {enabled: true}
+# events: {keep_months: 12}              # months of SpyTower "Eventos" kept

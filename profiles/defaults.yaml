@@ -67,6 +67,8 @@ virtualization:                   # Block 5: KVM plugin, VM disks on the pool
   shutdown_timeout: 60            # seconds each VM gets to shut down when the server powers off
 dashboard:                        # Block 7: SpyTower page /spytower/, cards, menu link, e-mail alerts
   enabled: true
+events:                           # SpyTower "Eventos": history on the `use: events` dataset
+  keep_months: 12                 # older months are deleted
 
 health:                           # Block 6
   system_backup:                  # weekly image of the system USB on the `use: backup` dataset
@@ -88,6 +90,6 @@ disks:                            # Block 6: hard disks of the pools (SSDs are n
                                   # (disk's own timer via OMV if it has APM, else hd-idle)
 
 # Block 3 (storage). Empty by default: describe yours in the profile. A dataset can carry
-# `use: compose | docker-data | vms` so Blocks 4 and 5 know where things go.
+# `use: compose | docker-data | vms | backup | events` so the blocks know where things go.
 pools: []
 datasets: []

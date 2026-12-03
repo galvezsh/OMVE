@@ -1,0 +1,610 @@
+#!/usr/bin/python3
+"""OMVE events: the history behind SpyTower's "Eventos" view (omve-events.timer, every minute).
+
+Each run reads every source from where the last run stopped (journal cursor, last snapshot of
+containers, VMs and the system disk mirror), turns what happened into events, groups bursts
+(23 failed SSH logins = one event) and appends them in one write per run:
+  - to <DIR>/YYYY-MM.jsonl on the `use: events` dataset (/etc/omve/events.conf), older months
+    gzip-compressed, months beyond KEEP_MONTHS deleted;
+  - to a small spool on the system disk while that dataset is missing; it moves when it is back.
+One event = one JSON line: ts, kind, level, type, obj, v (values for the page's text
+"ev_<type>"), src (where it came from) and raw (the original line).
+Python 3 standard library only. Parsing is kept apart from I/O so tests/test-events.py can feed
+it sample lines.
+"""
+import fcntl
+import glob
+import gzip
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+CONF = "/etc/omve/events.conf"
+STATE = "/var/lib/omve/events.state.json"
+SPOOL = "/var/lib/omve/events.spool.jsonl"
+MIRROR = "/var/lib/omve/mirror.json"
+LOCK = "/run/omve/events.lock"
+SPOOL_MAX = 4 * 1024 * 1024
+RAW_MAX = 300
+FIRST_RUN_HOURS = 24
+
+# Journal entries worth reading (journalctl matches, OR-ed): the rest is never parsed.
+JOURNAL_IDS = ("sshd-session", "sshd", "sudo", "smbd", "openmediavault-webgui", "omv-engined",
+               "omve-alert", "omve-update", "omve-mirror", "omve")
+MID_UNIT_FAILED = "d9b373ed55a64feb8242e02dbe79a49c"
+MID_SHUTDOWN = "98268866d1d54a499c4e98921d93bc40"    # logind: "System is powering down."
+MID_TARGET = "39f53479d3a045ac8e11786248231fbf"      # systemd: "Reached target ..."
+
+# Events from OMVE's own scripts (logger --journald with OMVE_EVENT): type -> (kind, level).
+OWN_TYPES = {
+    "ct_restart_crit": ("containers", "warn"),
+    "ct_restart_crit_fail": ("containers", "bad"),
+    "alert_new": ("system", "warn"),
+    "alert_fixed": ("system", "info"),
+}
+# Types grouped within one run when type + user + ip are the same (v.n = how many).
+GROUPED = {"ssh_fail", "ssh_login", "web_fail", "web_login", "smb_fail", "sudo_fail"}
+MIRROR_BAD = {"failed", "not_prepared", "booted_from_mirror"}
+DOCKER_ZERO = "0001-01-01T00:00:00Z"
+CLEAN_EXIT = {0, 137, 143}           # exit codes of a normal stop (docker stop / kill)
+
+
+def event(ts, kind, level, type_, obj, v, src, raw):
+    """One event record."""
+    return {"ts": int(ts), "kind": kind, "level": level, "type": type_, "obj": obj,
+            "v": v, "src": src, "raw": (raw or "")[:RAW_MAX]}
+
+
+# ---------------------------------------------------------------- journal: parsing (pure)
+
+def msg_text(e):
+    """The MESSAGE of a journal JSON entry as text (journalctl gives a byte list for non-UTF-8)."""
+    m = e.get("MESSAGE")
+    if isinstance(m, list):
+        return bytes(x for x in m if isinstance(x, int)).decode("utf-8", "replace")
+    return m if isinstance(m, str) else ""
+
+
+def entry_ts(e):
+    """Seconds since the epoch of a journal entry."""
+    try:
+        return int(e.get("__REALTIME_TIMESTAMP", "0")) // 1_000_000
+    except ValueError:
+        return int(time.time())
+
+
+def trusted(e):
+    """True when the entry really comes from the program it names. The trusted fields (_UID,
+    _EXE, _SYSTEMD_UNIT) are set by journald, so a user cannot forge them with `logger`."""
+    if e.get("_UID") == "0":
+        return True
+    if e.get("SYSLOG_IDENTIFIER") == "sudo" and e.get("_EXE") == "/usr/bin/sudo":
+        return True          # sudo logs with the caller's real uid
+    unit = e.get("_SYSTEMD_UNIT") or ""
+    return bool(re.fullmatch(r"php[0-9.]*-fpm\.service", unit))     # OMV web UI (PHP)
+
+
+SSH_FAIL = [
+    re.compile(r"^Invalid user (?P<user>\S*) from (?P<ip>\S+) port (?P<port>\d+)"),
+    re.compile(r"^Failed \S+ for (?:invalid user )?(?P<user>\S+) from (?P<ip>\S+) port (?P<port>\d+)"),
+    re.compile(r"^(?:Connection closed by|Disconnected from) authenticating user (?P<user>\S+) "
+               r"(?P<ip>\S+) port (?P<port>\d+) \[preauth\]"),
+    re.compile(r"maximum authentication attempts exceeded for (?:invalid user )?(?P<user>\S+) "
+               r"from (?P<ip>\S+) port (?P<port>\d+)"),
+]
+SSH_OK = re.compile(r"^Accepted (?P<method>\S+) for (?P<user>\S+) from (?P<ip>\S+) port (?P<port>\d+)")
+WEB = re.compile(r"^(?P<what>Unauthorized login attempt|Authorized login) from (?P<ip>\S+) "
+                 r"\(username=(?P<user>[^,)]*)")
+SUDO = re.compile(r"^\s*(?P<user>\S+) : (?P<n>\d+) incorrect password attempts? ;.*?COMMAND=(?P<cmd>.*)$")
+SMB = re.compile(r"Auth: \[[^\]]*\] user \[[^\]]*\]\\\[(?P<user>[^\]]*)\] at .*? status "
+                 r"\[(?P<status>NT_STATUS_\w+)\].*? remote host \[ipv[46]:(?P<ip>.+?):\d+\]")
+LOCKED = re.compile(r"Consecutive login failures for user (?P<user>\S+) account temporarily locked")
+
+
+def parse_entry(e, seen):
+    """Events for one journal entry. seen = set of (ip, port) already counted this run, so the
+    several lines sshd writes for one failed connection count once."""
+    if not trusted(e):
+        return []
+    ident = e.get("SYSLOG_IDENTIFIER") or ""
+    text = msg_text(e)
+    ts = entry_ts(e)
+    src = "journal:" + ident if ident else "journal"
+    out = []
+    own = e.get("OMVE_EVENT")
+    if own in OWN_TYPES and e.get("_UID") == "0":
+        kind, level = OWN_TYPES[own]
+        try:
+            v = json.loads(e.get("OMVE_V") or "{}")
+        except ValueError:
+            v = {}
+        return [event(ts, kind, level, own, e.get("OMVE_OBJ") or "", v if isinstance(v, dict) else {}, src, text)]
+    if e.get("MESSAGE_ID") == MID_UNIT_FAILED and e.get("_PID") == "1" and e.get("UNIT"):
+        return [event(ts, "system", "warn", "unit_failed", e["UNIT"], {"unit": e["UNIT"]}, src, text)]
+    m = LOCKED.search(text)
+    if m:
+        return [event(ts, "security", "bad", "locked", m["user"], {"user": m["user"]}, src, text)]
+    if ident in ("sshd-session", "sshd"):
+        m = SSH_OK.match(text)
+        if m:
+            out.append(event(ts, "security", "info", "ssh_login", m["ip"],
+                             {"user": m["user"], "ip": m["ip"], "method": m["method"], "n": 1}, src, text))
+        for rx in SSH_FAIL:
+            m = rx.search(text)
+            if m:
+                key = (m["ip"], m["port"])
+                if key not in seen:
+                    seen.add(key)
+                    out.append(event(ts, "security", "warn", "ssh_fail", m["ip"],
+                                     {"user": m["user"], "ip": m["ip"], "n": 1}, src, text))
+                break
+    elif ident == "openmediavault-webgui":
+        m = WEB.match(text)
+        if m:
+            ok = m["what"] == "Authorized login"
+            out.append(event(ts, "security", "info" if ok else "warn", "web_login" if ok else "web_fail",
+                             m["ip"], {"user": m["user"], "ip": m["ip"], "n": 1}, src, text))
+    elif ident == "sudo":
+        m = SUDO.match(text)
+        if m:
+            out.append(event(ts, "security", "warn", "sudo_fail", m["user"],
+                             {"user": m["user"], "n": int(m["n"]), "cmd": m["cmd"][:80]}, src, text))
+    elif ident == "smbd":
+        m = SMB.search(text)
+        if m and m["status"] != "NT_STATUS_OK":
+            out.append(event(ts, "security", "warn", "smb_fail", m["ip"],
+                             {"user": m["user"], "ip": m["ip"], "status": m["status"], "n": 1}, src, text.strip()))
+    return out
+
+
+def group(events):
+    """Merge events of a GROUPED type with the same type, user and ip into the first one (v.n
+    adds up, v.last = time of the last one). Order is kept."""
+    out, index = [], {}
+    for ev in events:
+        if ev["type"] not in GROUPED:
+            out.append(ev)
+            continue
+        key = (ev["type"], ev["v"].get("user"), ev["v"].get("ip"))
+        first = index.get(key)
+        if first is None:
+            index[key] = ev
+            out.append(ev)
+        else:
+            first["v"]["n"] = first["v"].get("n", 1) + ev["v"].get("n", 1)
+            first["v"]["last"] = ev["ts"]
+    return out
+
+
+# ---------------------------------------------------------------- snapshots: diffs (pure)
+
+def container_snapshot(inspect):
+    """Compact state per container name from `docker inspect` JSON."""
+    snap = {}
+    for c in inspect:
+        st = c.get("State") or {}
+        name = (c.get("Name") or "").lstrip("/")
+        if not name:
+            continue
+        snap[name] = {
+            "id": (c.get("Id") or "")[:12],
+            "running": bool(st.get("Running")),
+            "started": st.get("StartedAt") or "",
+            "finished": st.get("FinishedAt") or "",
+            "exit": st.get("ExitCode", 0),
+            "oom": bool(st.get("OOMKilled")),
+            "restarts": c.get("RestartCount", 0),
+            "health": (st.get("Health") or {}).get("Status") or "",
+        }
+    return snap
+
+
+def docker_exits(events):
+    """Last exit code per container name from `docker events` die lines (JSON objects)."""
+    out = {}
+    for e in events:
+        a = (e.get("Actor") or {}).get("Attributes") or {}
+        if e.get("Action") == "die" and a.get("name"):
+            try:
+                out[a["name"]] = int(a.get("exitCode", ""))
+            except ValueError:
+                pass
+    return out
+
+
+def diff_containers(old, new, ts, exits=None):
+    """Events between two container snapshots. A container recreated (new id) or new is not
+    an event; a hand restart (no RestartCount change, clean exit) neither. exits = last exit
+    code per name from docker events (a restarted container shows ExitCode 0 in inspect)."""
+    out = []
+    exits = exits or {}
+    for name, n in sorted(new.items()):
+        o = old.get(name)
+        if not o or o.get("id") != n["id"]:
+            continue
+        src = "docker"
+        if n["finished"] != o.get("finished") and n["finished"] not in ("", DOCKER_ZERO):
+            # It exited since the last run.
+            restarts = n["restarts"] - o.get("restarts", 0)
+            v = {"name": name, "exit": n["exit"]}
+            if n["oom"]:
+                out.append(event(ts, "containers", "bad", "ct_oom", name, v, src, ""))
+            elif n["running"] and restarts > 0:
+                v["n"] = restarts
+                if name in exits:
+                    v["exit"] = exits[name]
+                else:
+                    del v["exit"]                 # unknown: inspect says 0 while running
+                out.append(event(ts, "containers", "warn", "ct_restarted", name, v, src, ""))
+            elif not n["running"] and n["exit"] not in CLEAN_EXIT:
+                out.append(event(ts, "containers", "bad", "ct_died", name, v, src, ""))
+            elif not n["running"]:
+                out.append(event(ts, "containers", "info", "ct_stopped", name, v, src, ""))
+        if n["health"] != o.get("health"):
+            if n["health"] == "unhealthy":
+                out.append(event(ts, "containers", "warn", "ct_unhealthy", name, {"name": name}, src, ""))
+            elif n["health"] == "healthy" and o.get("health") == "unhealthy":
+                out.append(event(ts, "containers", "info", "ct_healthy", name, {"name": name}, src, ""))
+    return out
+
+
+def vm_state(line):
+    """'shut off (crashed)' -> ('shut off', 'crashed')."""
+    m = re.match(r"^\s*(.*?)\s*(?:\((.*)\))?\s*$", line or "")
+    return (m[1] or "", m[2] or "") if m else ("", "")
+
+
+def diff_vms(old, new, ts):
+    """Events between two VM snapshots {name: 'state (reason)'}."""
+    out = []
+    for name, cur in sorted(new.items()):
+        if name not in old or old[name] == cur:
+            continue
+        was, _ = vm_state(old[name])
+        now, why = vm_state(cur)
+        v = {"name": name, "reason": why}
+        if now == "crashed" or (now == "shut off" and why == "crashed"):
+            out.append(event(ts, "system", "bad", "vm_crash", name, v, "libvirt", cur))
+        elif now == "running" and was != "running":
+            out.append(event(ts, "system", "info", "vm_start", name, v, "libvirt", cur))
+        elif now == "shut off" and was != "shut off":
+            out.append(event(ts, "system", "info", "vm_stop", name, v, "libvirt", cur))
+    return out
+
+
+def diff_mirror(old, new, ts):
+    """Events when the system disk mirror's state changes (mirror.json)."""
+    if not new or new.get("state") == old:
+        return []
+    st = new.get("state") or ""
+    v = {"state": st, "error": (new.get("error") or "")[:200], "serial": new.get("serial") or ""}
+    if st in MIRROR_BAD:
+        return [event(ts, "system", "bad", "mirror_bad", "mirror", v, "omve-mirror", new.get("error") or "")]
+    if st == "missing":
+        return [event(ts, "system", "warn", "mirror_missing", "mirror", v, "omve-mirror", "")]
+    if st == "ok" and old in MIRROR_BAD | {"missing"}:
+        return [event(ts, "system", "info", "mirror_ok", "mirror", v, "omve-mirror", "")]
+    return []
+
+
+# ---------------------------------------------------------------- storage
+
+def month_of(ts):
+    """'YYYY-MM' (local time) of a timestamp."""
+    return time.strftime("%Y-%m", time.localtime(ts))
+
+
+def load_conf(path=CONF):
+    """DIR (may be empty) and KEEP_MONTHS from events.conf."""
+    conf = {"DIR": "", "KEEP_MONTHS": "12"}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k in conf:
+                    conf[k] = v.strip()
+    except OSError:
+        pass
+    try:
+        keep = max(1, min(120, int(conf["KEEP_MONTHS"])))
+    except ValueError:
+        keep = 12
+    return conf["DIR"], keep
+
+
+def store_ok(d):
+    """True when the events dataset is mounted and writable (a missing pool leaves an empty
+    folder at its mountpoint, which is not a mountpoint)."""
+    return bool(d) and os.path.ismount(d) and os.access(d, os.W_OK)
+
+
+def append_months(d, events):
+    """Append events to their month files in d, one write per file (gzip member for a month
+    already compressed)."""
+    by_month = {}
+    for ev in events:
+        by_month.setdefault(month_of(ev["ts"]), []).append(ev)
+    for month, evs in by_month.items():
+        data = "".join(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n" for ev in evs)
+        gz = os.path.join(d, month + ".jsonl.gz")
+        if os.path.exists(gz):
+            with gzip.open(gz, "at", encoding="utf-8") as f:
+                f.write(data)
+        else:
+            with open(os.path.join(d, month + ".jsonl"), "a", encoding="utf-8") as f:
+                f.write(data)
+
+
+def read_lines(path):
+    """Events of a .jsonl or .jsonl.gz file (bad lines skipped)."""
+    out = []
+    opener = gzip.open if path.endswith(".gz") else open
+    try:
+        with opener(path, "rt", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def maintain(d, keep, now):
+    """Compress finished months, delete months older than keep."""
+    cur = month_of(now)
+    y, m = map(int, cur.split("-"))
+    idx = y * 12 + m - 1 - keep
+    oldest = "%04d-%02d" % (idx // 12, idx % 12 + 1)     # months < oldest are deleted
+    for path in glob.glob(os.path.join(d, "????-??.jsonl")) + glob.glob(os.path.join(d, "????-??.jsonl.gz")):
+        month = os.path.basename(path)[:7]
+        if month < oldest:
+            os.remove(path)
+        elif month < cur and path.endswith(".jsonl"):
+            with open(path, "rb") as src, gzip.open(path + ".gz", "ab") as dst:
+                dst.write(src.read())
+            os.remove(path)
+
+
+def store(events, d, keep, now, spool=SPOOL):
+    """Write the run's events: to the dataset when usable (spool first), else to the spool.
+    Returns 'ok' or 'spool'."""
+    if store_ok(d):
+        pending = read_lines(spool) if os.path.exists(spool) else []
+        if pending or events:
+            append_months(d, pending + events)
+        if pending:
+            os.remove(spool)
+        maintain(d, keep, now)
+        return "ok"
+    if events:
+        os.makedirs(os.path.dirname(spool), exist_ok=True)
+        with open(spool, "a", encoding="utf-8") as f:
+            f.write("".join(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n" for ev in events))
+        trim_spool(spool)
+    return "spool"
+
+
+def trim_spool(spool, high=SPOOL_MAX, low=SPOOL_MAX // 2):
+    """Keep the spool small on the system disk: past `high` bytes keep only the newest lines
+    that fit in `low` bytes (only happens without an events dataset for a long time)."""
+    if os.path.getsize(spool) <= high:
+        return
+    with open(spool, encoding="utf-8") as f:
+        lines = f.readlines()
+    kept, size = [], 0
+    for line in reversed(lines):
+        size += len(line.encode("utf-8"))
+        if size > low:
+            break
+        kept.append(line)
+    with open(spool + ".tmp", "w", encoding="utf-8") as f:
+        f.writelines(reversed(kept))
+    os.replace(spool + ".tmp", spool)
+
+
+# ---------------------------------------------------------------- sources (I/O)
+
+def run(cmd, timeout=60):
+    """Output of a command, or None when it fails."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def active(unit):
+    """True when a systemd unit is active."""
+    return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+
+
+def journal_matches():
+    """journalctl match arguments: our identifiers OR unit failures OR boot targets."""
+    args = ["SYSLOG_IDENTIFIER=" + i for i in JOURNAL_IDS]
+    return args + ["+", "MESSAGE_ID=" + MID_UNIT_FAILED]
+
+
+def collect_journal(state, now):
+    """Events from the journal since the saved cursor (first run: the last 24 h)."""
+    base = ["journalctl", "-o", "json", "--no-pager", "--show-cursor"]
+    cur = state.get("cursor")
+    out = None
+    if cur:
+        out = run(base + ["--after-cursor", cur] + journal_matches())
+    if out is None:     # no cursor yet, or the journal no longer has it (vacuumed)
+        since = state.get("last_run") or now - FIRST_RUN_HOURS * 3600
+        out = run(base + ["--since", "@%d" % since] + journal_matches()) or ""
+    events, seen = [], set()
+    for line in out.splitlines():
+        if line.startswith("-- cursor: "):
+            state["cursor"] = line[len("-- cursor: "):].strip()
+            continue
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        events += parse_entry(e, seen)
+    return events
+
+
+def boot_clean(boot_id):
+    """Did the boot we last saw running end with a clean shutdown? OMV keeps /var/log in RAM
+    (writecache) and copies it to disk at a clean shutdown, so after a power cut that boot's
+    journal is simply gone: missing = not clean. Returns True, False or None (unknown)."""
+    boots = run(["journalctl", "--list-boots", "-o", "json", "--no-pager"])
+    if boots is None:
+        return None
+    try:
+        known = {b.get("boot_id", "").replace("-", "") for b in json.loads(boots or "[]")}
+    except ValueError:
+        return None
+    bid = boot_id.replace("-", "")
+    if bid not in known:
+        return False
+    for match in ("MESSAGE_ID=" + MID_SHUTDOWN, "UNIT=shutdown.target"):
+        out = run(["journalctl", "-b", bid, "-o", "json", "--no-pager", "-n", "1", match])
+        if out is None:
+            return None
+        if out.strip():
+            return True
+    return False
+
+
+def collect_boot(state, now):
+    """A boot event once per boot, and an unclean-shutdown event when the boot we saw before
+    did not stop cleanly (power cut, hang, reset); its time = our last run in that boot."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            boot_id = f.read().strip()
+    except OSError:
+        return []
+    prev = state.get("boot_id")
+    if prev == boot_id:
+        return []
+    state["boot_id"] = boot_id
+    with open("/proc/uptime", encoding="ascii") as f:
+        booted = now - int(float(f.read().split()[0]))
+    out = []
+    if prev and boot_clean(prev) is False:
+        out.append(event(state.get("last_run") or booted, "system", "bad", "unclean", "server", {},
+                         "journal", "no clean shutdown before this boot"))
+    out.append(event(booted, "system", "info", "boot", "server", {"kernel": os.uname().release},
+                     "journal", ""))
+    return out
+
+
+def collect_containers(state, now):
+    """Container events by comparing `docker inspect` with the last run."""
+    if not active("docker"):
+        return []
+    ids = run(["docker", "ps", "-aq"])
+    if ids is None:
+        return []
+    ids = ids.split()
+    data = json.loads(run(["docker", "inspect"] + ids) or "[]") if ids else []
+    new = container_snapshot(data)
+    old = state.get("containers")
+    state["containers"] = new
+    if old is None:
+        return []
+    # Exit codes of the deaths since the last run (Docker's in-memory event buffer is short, so
+    # this only adds detail: the snapshots above are the source of truth).
+    since = state.get("last_run") or now - 120
+    lines = run(["docker", "events", "--since", str(since), "--until", str(now),
+                 "--filter", "type=container", "--filter", "event=die", "--format", "{{json .}}"]) or ""
+    died = []
+    for line in lines.splitlines():
+        try:
+            died.append(json.loads(line))
+        except ValueError:
+            pass
+    return diff_containers(old, new, now, docker_exits(died))
+
+
+def collect_vms(state, now):
+    """VM events by comparing `virsh domstate --reason` with the last run."""
+    if not os.path.exists("/usr/bin/virsh") or not active("libvirtd"):
+        return []
+    names = run(["virsh", "-c", "qemu:///system", "list", "--all", "--name"])
+    if names is None:
+        return []
+    new = {}
+    for n in names.split():
+        st = run(["virsh", "-c", "qemu:///system", "domstate", "--reason", n])
+        if st is not None:
+            new[n] = st.strip()
+    old = state.get("vms")
+    state["vms"] = new
+    return diff_vms(old, new, now) if old is not None else []
+
+
+def collect_mirror(state, now):
+    """System disk mirror events from omve-mirror's result file."""
+    try:
+        with open(MIRROR, encoding="utf-8") as f:
+            new = json.load(f)
+    except (OSError, ValueError):
+        return []
+    old = state.get("mirror")
+    state["mirror"] = new.get("state")
+    return diff_mirror(old, new, now) if old is not None else []
+
+
+def load_state():
+    """Saved state of the last run ({} the first time)."""
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    """Save the state atomically, only when it changed (fewer writes on the system disk)."""
+    text = json.dumps(state, sort_keys=True, separators=(",", ":"))
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            if f.read() == text:
+                return
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE + ".tmp", "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(STATE + ".tmp", STATE)
+
+
+def main():
+    """One collection run."""
+    os.umask(0o077)
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    lock = open(LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0                       # the previous run is still going
+    now = int(time.time())
+    state = load_state()
+    events = []
+    for collect in (collect_boot, collect_journal, collect_containers, collect_vms, collect_mirror):
+        try:
+            events += collect(state, now)
+        except Exception as e:     # one broken source must not stop the others
+            print(f"omve-events: {collect.__name__}: {e}", file=sys.stderr)
+    events = group(sorted(events, key=lambda ev: ev["ts"]))
+    d, keep = load_conf()
+    where = store(events, d, keep, now)
+    state["last_run"] = now
+    state["store"] = where
+    save_state(state)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

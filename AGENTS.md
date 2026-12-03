@@ -28,6 +28,8 @@ assets/logo/                 OMVE logo (omve*, README header) and SpyTower logo 
 tools/render-logo.py         renders the PNGs (librsvg via GdkPixbuf) and copies the page's icons
 tests/test-smart.sh          checks omve-smart's parser against sample smartctl JSON (tests/smart/)
 tests/test-lang.py           checks SpyTower's language files (www/lang/*.json) and the keys the code uses
+tests/test-events.py         checks omve-events (plugin usr/sbin, Python 3 stdlib: SpyTower "Eventos"
+                             collector) on sample journal lines (tests/events/), diffs and storage
 ```
 
 - State lives on the server in `/var/lib/omve/state` (stage done, reboot pending).
