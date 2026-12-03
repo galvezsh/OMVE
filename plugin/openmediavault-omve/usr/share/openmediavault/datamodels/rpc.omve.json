@@ -33,6 +33,16 @@
   },
   {
     "type": "rpc",
+    "id": "rpc.omve.getevents",
+    "params": {
+      "type": "object",
+      "properties": {
+        "days": { "type": "integer", "enum": [1, 7, 30], "required": true }
+      }
+    }
+  },
+  {
+    "type": "rpc",
     "id": "rpc.omve.dismississue",
     "params": {
       "type": "object",

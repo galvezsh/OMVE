@@ -320,6 +320,14 @@ function renderIssues(list, hidden) {
       a.href = "/#" + i.url; a.target = "omv";
       row.append(a);
     }
+    // Red problems that have a history: straight to the "Eventos" view, filtered.
+    const kind = /^container:/.test(i.id) ? "containers" : /^(vm:|sys:mirror)/.test(i.id) ? "system" : null;
+    if (i.level === "bad" && kind && view !== "events") {
+      const a = el("a", "goto events", t("ev_goto"));
+      a.href = "#eventos";
+      a.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); evKind = kind; showView("events"); };
+      row.append(a);
+    }
     if (i.level !== "bad") {
       const close = el("button", "close", "✕");
       close.title = t("hide_issue");
@@ -563,15 +571,237 @@ document.addEventListener("click", (ev) => {
   loadHistory(true).catch(() => {});
 });
 
-// ---- View switch (Overview / Disks), remembered in the address (#discos) ------------------------
-let view = location.hash === "#discos" ? "disks" : "overview";
+// ---- Events view ------------------------------------------------------------------------------
+// omve-events writes one event per line; the page asks for 30 days once a minute and filters here.
+const KINDS = ["security", "containers", "system", "versions", "disks"];
+const GROUPED = ["ssh_fail", "ssh_login", "web_fail", "web_login", "smb_fail", "sudo_fail"];
+const FAILS = ["ct_restarted", "ct_died", "ct_oom", "ct_restart_crit", "ct_restart_crit_fail"];
+const SYS_BAD = ["unclean", "vm_crash", "unit_failed", "mirror_bad", "ct_restart_crit_fail"];
+// Where "Ver en OMV" goes for each source (OMV routes).
+const SRC_URL = { journal: "/diagnostics/system-logs/logs", docker: "/services/compose/containers",
+  libvirt: "/services/kvm/vm", apt: "/system/updatemgmt/updates" };
+let evData = null, evAt = 0, evDays = 7, evKind = "all", lastContainers = [];
+
+// Text with a singular form: key_1 when n is 1 and that key exists.
+const tn = (key, n, vars) => t(n === 1 && TEXT[key + "_1"] !== undefined ? key + "_1" : key, { n, ...vars });
+function dayLabel(ts, now) {
+  const d = new Date(ts * 1000), today = new Date(now * 1000);
+  const days = Math.round((new Date(today.toDateString()) - new Date(d.toDateString())) / 86400000);
+  if (days === 0) return t("ev_today");
+  if (days === 1) return t("ev_yesterday");
+  return d.toLocaleDateString(LANG, { weekday: "long", day: "numeric", month: "long" });
+}
+const whenText = (ts, now) => `${dayLabel(ts, now).toLowerCase()} ${hhmm(ts)}`;
+
+// Merge repeated logins/failures of the same user and IP that follow within 10 minutes (the
+// collector already groups each minute): "23 intentos fallidos por SSH desde X en 10 min".
+function mergeBursts(list) {
+  const out = [], open = new Map();
+  for (const e of [...list].sort((a, b) => a.ts - b.ts)) {
+    if (!GROUPED.includes(e.type)) { out.push(e); continue; }
+    const key = `${e.type}|${e.v.user}|${e.v.ip}`;
+    const g = open.get(key);
+    const end = g ? (g.v.last || g.ts) : 0;
+    if (g && e.ts - end <= 600) {
+      g.v.n = (g.v.n || 1) + (e.v.n || 1);
+      g.v.last = e.v.last || e.ts;
+    } else {
+      const copy = { ...e, v: { ...e.v } };
+      open.set(key, copy);
+      out.push(copy);
+    }
+  }
+  return out.sort((a, b) => b.ts - a.ts);
+}
+
+// Main text and grey detail of one event.
+function evText(e) {
+  const v = e.v || {}, n = v.n || 1;
+  const main = tn("ev_" + e.type, n, v);
+  const d = [];
+  if (["ssh_fail", "web_fail", "smb_fail"].includes(e.type) && v.user) d.push(t("ev_d_user", { user: v.user }));
+  if (GROUPED.includes(e.type) && v.last && v.last - e.ts >= 60) d.push(t("ev_d_within", { m: Math.round((v.last - e.ts) / 60) }));
+  if (["ssh_login", "web_login"].includes(e.type) && n > 1) d.push(t("ev_d_times", { n }));
+  if (e.type === "sudo_fail" && v.cmd) d.push(v.cmd);
+  if (e.type === "ct_restarted") {
+    d.push(t("ev_d_times", { n }));
+    if (v.exit !== undefined) d.push(t("ev_d_code", { code: v.exit }));
+  }
+  if (e.type === "boot" && v.kernel) d.push(`kernel ${v.kernel}`);
+  if (e.type === "mirror_bad" && v.error) d.push(v.error);
+  return [main, d.join(" · ")];
+}
+
+// Why a container failed, for the stability table.
+function causeText(e) {
+  const v = e.v || {};
+  if (e.type === "ct_oom") return t("ev_cause_oom");
+  if (e.type === "ct_restart_crit" || e.type === "ct_restart_crit_fail") return t("ev_cause_crit");
+  if (v.exit !== undefined && v.exit !== 0) return t("ev_cause_exit", { code: v.exit });
+  return t("ev_cause_restart");
+}
+
+function renderEvents() {
+  if (!evData) return;
+  const now = evData.time;
+  const all = mergeBursts(evData.events || []);
+  const inPeriod = all.filter((e) => e.ts >= now - evDays * 86400);
+  const shown = inPeriod.filter((e) => evKind === "all" || e.kind === evKind);
+  const period = t({ 1: "ev_p1", 7: "ev_p7", 30: "ev_p30" }[evDays]);
+
+  // Store state: dataset missing, no dataset, or the collector stopped.
+  const note = $("evnotice");
+  let msg = "";
+  if (evData.store === "spool") msg = t("ev_store_spool");
+  else if (evData.store === "none") msg = t("ev_store_none");
+  else if (evData.lastRun && now - evData.lastRun > 600) msg = t("ev_stale", { t: whenText(evData.lastRun, now) });
+  note.hidden = !msg;
+  note.textContent = msg;
+
+  // Kind chips with counts.
+  const chip = (k, n) => {
+    const a = el("a", evKind === k ? "on" : null, t("ev_k_" + k));
+    a.href = "#"; a.dataset.kind = k;
+    a.append(el("span", "n", n));
+    return a;
+  };
+  $("evkinds").replaceChildren(chip("all", inPeriod.length),
+    ...KINDS.map((k) => chip(k, inPeriod.filter((e) => e.kind === k).length)));
+  document.querySelectorAll("#evperiod a").forEach((a) => a.classList.toggle("on", Number(a.dataset.days) === evDays));
+
+  renderEvTiles(inPeriod, now);
+  renderStability(all, now);
+
+  // Timeline grouped by day.
+  $("evcount").textContent = t("ev_count", { n: shown.length, period });
+  $("evempty").hidden = shown.length > 0;
+  const rows = [];
+  let day = "";
+  for (const e of shown) {
+    const label = dayLabel(e.ts, now);
+    if (label !== day) { day = label; rows.push(el("div", "day", label)); }
+    const [main, detail] = evText(e);
+    const row = el("div", "ev");
+    const text = el("div", "text");
+    text.append(el("span", "main", main));
+    if (detail) text.append(el("span", "detail", " · " + detail));
+    row.append(el("span", "time", hhmm(e.ts)), el("span", "dot " + e.level), el("span", "kind", t("ev_k_" + e.kind)), text);
+    const url = SRC_URL[String(e.src || "").split(":")[0]];
+    if (url) {
+      const a = el("a", "goto", t("ev_view"));
+      a.href = "/#" + url; a.target = "omv";
+      row.append(a);
+    } else row.append(el("span"));
+    row.title = `${t("ev_source")}: ${e.src}` + (e.raw ? `\n${e.raw}` : "");
+    rows.push(row);
+  }
+  $("evlist").replaceChildren(...rows);
+}
+
+// The 4 summary tiles: security, containers, system, versions (period of the chips).
+function renderEvTiles(list, now) {
+  const tile = (kind, level, value, sub) => {
+    const x = el("div", "tile " + level);
+    x.append(el("div", "label", t("ev_k_" + kind)), el("div", "value", value));
+    if (sub) x.append(el("div", "sub", sub));
+    return x;
+  };
+  const of = (types) => list.filter((e) => types.includes(e.type));
+  const sum = (l) => l.reduce((s, e) => s + (e.v.n || 1), 0);
+
+  const ssh = sum(of(["ssh_fail"])), web = sum(of(["web_fail"])), smb = sum(of(["smb_fail"])), sudo = sum(of(["sudo_fail"]));
+  const fails = ssh + web + smb + sudo, locks = of(["locked"]).length;
+  const parts = [["SSH", ssh], ["web", web], ["Samba", smb], ["sudo", sudo]].filter(([, n]) => n).map(([k, n]) => `${k} ${n}`);
+  if (locks) parts.push(tn("ev_tile_locks", locks));
+  const sec = tile("security", fails || locks ? (locks ? "bad" : "warn") : "ok",
+    fails ? tn("ev_tile_sec_n", fails) : t("ev_tile_sec_0"), parts.join(" · "));
+
+  const per = {};
+  for (const e of of(FAILS)) per[e.obj] = (per[e.obj] || 0) + (e.type === "ct_restarted" ? (e.v.n || 1) : 1);
+  const worst = Object.entries(per).sort((a, b) => b[1] - a[1])[0];
+  let ct;
+  if (worst) {
+    const c = lastContainers.find((x) => x.name === worst[0]);
+    const sub = c ? t(c.state === "running" ? "ev_tile_ct_running" : "ev_tile_ct_down") : "";
+    ct = tile("containers", "warn", tn("ev_tile_ct_n", worst[1], { name: worst[0] }), sub);
+  } else ct = tile("containers", "ok", t("ev_tile_ct_0"), "");
+
+  const unclean = of(["unclean"]), bad = of(SYS_BAD);
+  let sys;
+  if (unclean.length) sys = tile("system", "bad", tn("ev_tile_sys_unclean", unclean.length), whenText(unclean[0].ts, now));
+  else if (bad.length) sys = tile("system", "warn", tn("ev_tile_sys_n", bad.length), whenText(bad[0].ts, now));
+  else sys = tile("system", "ok", t("ev_tile_sys_0"), "");
+
+  const ver = list.filter((e) => e.kind === "versions");
+  const vt = tile("versions", "none", ver.length ? tn("ev_tile_ver_n", ver.length) : t("ev_tile_ver_0"),
+    ver.length ? whenText(ver[0].ts, now) : "");
+  $("evtiles").replaceChildren(sec, ct, sys, vt);
+}
+
+// Container stability over 7 days, whatever the chosen period: failures 24 h / 7 d, a bar per
+// day, last failure with its cause. Containers that exist now plus any that failed.
+function renderStability(all, now) {
+  const week = all.filter((e) => e.ts >= now - 7 * 86400 && FAILS.includes(e.type));
+  const names = [...new Set([...lastContainers.map((c) => c.name), ...week.map((e) => e.obj)])].sort();
+  $("evstabempty").hidden = names.length > 0;
+  const weight = (e) => (e.type === "ct_restarted" ? (e.v.n || 1) : 1);
+  $("evstab").replaceChildren(...names.map((name) => {
+    const mine = week.filter((e) => e.obj === name);
+    const d1 = mine.filter((e) => e.ts >= now - 86400).reduce((s, e) => s + weight(e), 0);
+    const d7 = mine.reduce((s, e) => s + weight(e), 0);
+    const perDay = Array.from({ length: 7 }, (_, i) => mine
+      .filter((e) => e.ts < now - (6 - i) * 86400 && e.ts >= now - (7 - i) * 86400).reduce((s, e) => s + weight(e), 0));
+    const top = Math.max(1, ...perDay);
+    const bars = el("span", "days");
+    for (const n of perDay) {
+      const b = el("span", n ? null : "zero");
+      b.style.height = `${Math.max(3, Math.round((n / top) * 16))}px`;
+      b.title = String(n);
+      bars.append(b);
+    }
+    const c = lastContainers.find((x) => x.name === name);
+    const last = mine[0];
+    const tr = el("tr");
+    tr.append(
+      td(null, el("span", "name", name)),
+      td(t("ev_th_now"), c ? pill(STATE, c.state, c.level) : el("span", "no", "—")),
+      td("24 h", String(d1), "num"),
+      td(t("days7"), el("span", "n" + (d7 ? " t-warn" : ""), String(d7)), "num"),
+      td(t("ev_th_perday"), bars),
+      td(t("ev_th_last"), last ? `${whenText(last.ts, now)} · ${causeText(last)}` : "—"),
+    );
+    return tr;
+  }));
+}
+
+async function loadEvents(force) {
+  if (!force && Date.now() - evAt < 60000) { renderEvents(); return; }   // new events: once a minute
+  evAt = Date.now();
+  evData = await rpc("Omve", "getEvents", { days: 30 });
+  renderEvents();
+}
+document.addEventListener("click", (ev) => {
+  const k = ev.target.closest("#evkinds a[data-kind]");
+  const p = ev.target.closest("#evperiod a[data-days]");
+  if (!k && !p) return;
+  ev.preventDefault();
+  if (k) evKind = k.dataset.kind;
+  if (p) evDays = Number(p.dataset.days);
+  renderEvents();
+});
+
+// ---- View switch (Overview / Disks / Events), remembered in the address (#discos, #eventos) -----
+const VIEW_HASH = { disks: "#discos", events: "#eventos" };
+let view = Object.keys(VIEW_HASH).find((k) => VIEW_HASH[k] === location.hash) || "overview";
 function showView(v) {
   view = v;
   $("view-overview").hidden = v !== "overview";
   $("view-disks").hidden = v !== "disks";
+  $("view-events").hidden = v !== "events";
   document.querySelectorAll(".views a[data-view]").forEach((a) => a.classList.toggle("on", a.dataset.view === v));
-  history.replaceState(null, "", v === "disks" ? "#discos" : location.pathname);
+  history.replaceState(null, "", VIEW_HASH[v] || location.pathname);
   if (v === "overview") historyAt = 0;
+  if (v === "events") evAt = 0;
   refresh();
 }
 document.addEventListener("click", (ev) => {
@@ -604,6 +834,7 @@ async function load() {
     renderIssues(o.issues || [], o.hidden || 0);
     renderServer(o.server);
     renderContainers(o.containers);
+    lastContainers = o.containers || [];
     renderVms(o.vms);
     renderStorage(o.storage);
     renderSystem(o.system, o.time);
@@ -614,6 +845,7 @@ async function load() {
       renderOthers(d.others || []);
       $("smartfoot").textContent = d.smartAge ? t("smart_foot", { t: d.smartAge }) : t("smart_none");
     }
+    if (view === "events") await loadEvents(false);
     const time = new Date().toLocaleTimeString(LANG);
     $("updated").textContent = (every() ? "⟳ " : "⏸ ") + time;
     $("updated").title = every() ? t("updated", { time }) : t("paused", { time });

@@ -21,7 +21,7 @@
           <option value="10">10 s</option><option value="30">30 s</option><option value="0" data-i18n="pause">Pause</option>
         </select></label>
       <nav class="views" aria-label="View">
-        <a href="#" data-view="overview" class="on" data-i18n="view_overview">Overview</a><a href="#discos" data-view="disks" data-i18n="view_disks">Disks</a>
+        <a href="#" data-view="overview" class="on" data-i18n="view_overview">Overview</a><a href="#discos" data-view="disks" data-i18n="view_disks">Disks</a><a href="#eventos" data-view="events" data-i18n="view_events">Events</a>
       </nav>
     </div>
     <div class="status session-only"><span id="state" class="pill none" data-i18n="loading">Loading…</span></div>
@@ -107,6 +107,29 @@
         <span id="smartfoot"></span>
         <a class="goto button" href="/#/storage/smart/devices" target="omv" data-i18n="smart_button">SMART in OMV ↗</a>
       </div>
+    </div>
+
+    <!-- Events: what happened over time (omve-events), filtered here; one RPC call a minute. -->
+    <div id="view-events" class="session-only" hidden>
+      <div class="evbar">
+        <nav class="chips" id="evkinds" aria-label="Kind"></nav>
+        <nav class="views range" id="evperiod" aria-label="Period"><a href="#" data-days="1">24 h</a><a href="#" data-days="7" class="on" data-i18n="days7">7 days</a><a href="#" data-days="30" data-i18n="days30">30 days</a></nav>
+      </div>
+      <div id="evnotice" class="notice" hidden></div>
+      <section class="tiles evtiles" id="evtiles"></section>
+      <section class="card">
+        <h2><span data-i18n="ev_stability">Container stability</span> <span class="count" data-i18n="ev_stability_sub">restarts in 7 days</span></h2>
+        <table class="table evstab">
+          <thead><tr><th data-i18n="th_name">Name</th><th data-i18n="ev_th_now">Now</th><th class="num">24 h</th><th class="num" data-i18n="days7">7 days</th><th data-i18n="ev_th_perday">Per day (7 d)</th><th data-i18n="ev_th_last">Last failure</th></tr></thead>
+          <tbody id="evstab"></tbody>
+        </table>
+        <p id="evstabempty" class="empty" hidden data-i18n="no_containers">Docker stopped or no containers.</p>
+      </section>
+      <section class="card">
+        <h2><span data-i18n="view_events">Events</span> <span id="evcount" class="count"></span><a class="goto" href="/#/diagnostics/system-logs/logs" target="omv" data-i18n="ev_all_logs">Full logs in OMV ↗</a></h2>
+        <div id="evlist" class="evlist"></div>
+        <p id="evempty" class="empty" hidden data-i18n="ev_none">No events in this period.</p>
+      </section>
     </div>
   </main>
   <script src="omve.js"></script>

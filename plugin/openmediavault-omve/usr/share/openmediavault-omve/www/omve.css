@@ -122,7 +122,7 @@ a.tile:hover { outline: 2px solid var(--accent); }
 .bar-info b { color: var(--text); }
 
 /* The two views keep the page grid; [hidden] must win over display: grid. */
-#view-overview, #view-disks, #pools { display: grid; gap: 1.25rem; }
+#view-overview, #view-disks, #view-events, #pools { display: grid; gap: 1.25rem; }
 [hidden] { display: none !important; }
 /* View switch (Resumen / Discos). */
 .views { display: flex; background: var(--none-bg); border-radius: 999px; padding: .2rem; }
@@ -195,6 +195,34 @@ a.tile:hover { outline: 2px solid var(--accent); }
 .t-warn { color: var(--warn); font-weight: 700; } .t-bad { color: var(--bad); font-weight: 700; }
 .zzz { color: var(--muted); font-size: .8rem; }
 
+/* Events view */
+.evbar { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; }
+.chips { display: flex; flex-wrap: wrap; gap: .4rem; }
+.chips a { padding: .3rem .8rem; border-radius: 999px; background: var(--none-bg); color: var(--text);
+  text-decoration: none; font-size: .85rem; font-weight: 600; }
+.chips a .n { color: var(--muted); font-weight: 500; margin-left: .3rem; }
+.chips a.on { background: var(--accent); color: #fff; } .chips a.on .n { color: rgba(255,255,255,.8); }
+.evbar .range { margin-left: auto; }
+.evtiles .tile { flex: 1 1 220px; }
+.evtiles .tile .value { white-space: normal; font-size: 1.2rem; }
+.evtiles .tile .sub { color: var(--muted); font-size: .82rem; margin-top: .15rem; }
+.evstab .days { display: inline-flex; gap: 3px; align-items: flex-end; height: 1rem; }
+.evstab .days span { width: 7px; border-radius: 2px; background: var(--warn); }
+.evstab .days span.zero { height: 2px !important; background: var(--line); }
+.evstab .n.t-warn { color: var(--warn); }
+.evlist .day { color: var(--muted); font-size: .78rem; font-weight: 650; text-transform: uppercase;
+  letter-spacing: .05em; padding: .9rem .6rem .35rem; }
+.evlist .day:first-child { padding-top: .2rem; }
+.ev { display: grid; grid-template-columns: 3.4rem .7rem 8.5rem 1fr auto; gap: .6rem; align-items: baseline;
+  padding: .55rem .6rem; border-bottom: 1px solid var(--line); }
+.ev .time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ev .dot { width: .55rem; height: .55rem; border-radius: 50%; background: var(--muted); }
+.ev .dot.warn { background: var(--warn); } .ev .dot.bad { background: var(--bad); } .ev .dot.info { background: var(--muted); }
+.ev .kind { color: var(--muted); font-size: .75rem; font-weight: 650; text-transform: uppercase; letter-spacing: .05em; }
+.ev .detail { color: var(--muted); font-size: .85rem; }
+.ev .goto { margin-left: 0; color: var(--accent); white-space: nowrap; }
+.issue .goto.events { margin-left: .4rem; }
+
 @media (max-width: 900px) {
   .cols, .charts { grid-template-columns: 1fr; }
   main { padding: 1rem; }
@@ -209,4 +237,11 @@ a.tile:hover { outline: 2px solid var(--accent); }
   .card .table td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); font-size: .8rem; }
   .bar-row { grid-template-columns: 5rem 1fr; } .bar-info { grid-column: 1 / -1; }
   .card .table td.num { text-align: left; }
+  .controls { flex-wrap: wrap; }
+  .card h2 { flex-wrap: wrap; }
+  .card .table.evstab td { grid-column: 1 / -1; white-space: normal; }
+  .ev { grid-template-columns: 3rem .6rem 1fr; }
+  .ev .kind { display: none; }
+  .ev .goto { grid-column: 3; }
+  .evbar .range { margin-left: 0; }
 }

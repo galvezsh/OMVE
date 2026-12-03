@@ -18,6 +18,10 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     const LANG_DIR = "/usr/share/openmediavault-omve/www/lang";   // one JSON per language
     const LANG_FILE = "/etc/omve/language";   // server default (OMVE writes it from the profile)
     const LANGS = ["es", "en", "pt", "fr", "de", "it"];
+    const EVENTS_CONF = "/etc/omve/events.conf";            // DIR, KEEP_MONTHS (Block 7)
+    const EVENTS_STATE = "/var/lib/omve/events.state.json";  // omve-events' last run
+    const EVENTS_SPOOL = "/var/lib/omve/events.spool.jsonl"; // while the dataset is missing
+    const EVENTS_MAX = 5000;
 
     /** Language of the texts of this request (page: its own; mails and OMV cards: server default). */
     private $lang = "en";
@@ -38,6 +42,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         $this->registerMethod("getStorage");
         $this->registerMethod("getDisks");
         $this->registerMethod("getHistory");
+        $this->registerMethod("getEvents");
         $this->registerMethod("setCritical");
         $this->registerMethod("dismissIssue");
         $this->registerMethod("restoreIssues");
@@ -632,6 +637,56 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         $this->validateMethodParams($params, "rpc.omve.gethistory");
         $secs = ["1h" => 3600, "24h" => 86400, "7d" => 604800][$params["range"]];
         return ["range" => $params["range"], "cpu" => $this->cpuHistory($secs), "net" => $this->netHistory($secs)];
+    }
+
+    /** Lines of one events file (.jsonl or .jsonl.gz) newer than $since, as arrays. */
+    private function readEvents(string $path, int $since): array
+    {
+        $out = [];
+        $fh = @fopen((str_ends_with($path, ".gz") ? "compress.zlib://" : "") . $path, "r");
+        if (!$fh) return $out;
+        while (($line = fgets($fh)) !== false) {
+            $e = json_decode($line, true);
+            if (is_array($e) && intval($e["ts"] ?? 0) >= $since) $out[] = $e;
+        }
+        fclose($fh);
+        return $out;
+    }
+
+    /** Event history for the "Eventos" view (written by omve-events): the last 1, 7 or 30 days,
+     *  newest first, at most EVENTS_MAX. store: ok (on the events dataset) | spool (dataset
+     *  missing: on the system disk) | none (the profile has no `use: events` dataset). */
+    public function getEvents($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $this->validateMethodParams($params, "rpc.omve.getevents");
+        $now = time();
+        $since = $now - intval($params["days"]) * 86400;
+        $conf = ["DIR" => "", "KEEP_MONTHS" => "12"];
+        foreach (@file(self::EVENTS_CONF, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+            [$k, $v] = array_pad(explode("=", $line, 2), 2, "");
+            if (array_key_exists($k, $conf)) $conf[$k] = trim($v);
+        }
+        $state = json_decode(@file_get_contents(self::EVENTS_STATE) ?: "{}", true) ?: [];
+        $events = [];
+        $dir = $conf["DIR"];
+        if ($dir !== "" && is_dir($dir)) {
+            for ($m = strtotime(date("Y-m-01", $since)); $m <= $now; $m = strtotime("+1 month", $m)) {
+                foreach ([".jsonl", ".jsonl.gz"] as $ext) {
+                    $f = $dir . "/" . date("Y-m", $m) . $ext;
+                    if (is_file($f)) $events = array_merge($events, $this->readEvents($f, $since));
+                }
+            }
+        }
+        if (is_file(self::EVENTS_SPOOL)) $events = array_merge($events, $this->readEvents(self::EVENTS_SPOOL, $since));
+        usort($events, fn($a, $b) => intval($b["ts"] ?? 0) <=> intval($a["ts"] ?? 0));
+        return [
+            "events" => array_slice($events, 0, self::EVENTS_MAX),
+            "store" => $dir === "" ? "none" : ($state["store"] ?? "ok"),
+            "lastRun" => intval($state["last_run"] ?? 0),
+            "keepMonths" => intval($conf["KEEP_MONTHS"]),
+            "time" => $now,
+        ];
     }
 
     // ---- data ----------------------------------------------------------------------------

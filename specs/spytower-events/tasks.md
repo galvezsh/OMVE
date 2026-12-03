@@ -15,8 +15,12 @@ Phase 1: collector + storage (security, containers, system)
   critical restart of a frozen Pi-hole + alert mails, events dataset unmounted (spool) and back
   (flushed), power cut (unclean) vs clean reboot (boot only). Not tested yet: mirror events.
 Phase 2: page
-- [ ] T8: RPC getEvents (AC11). Check: VM + mock.
-- [ ] T9: View "Eventos", lang keys x6, links (AC11-AC13). Check: test-lang, mock screenshots, VM.
+- [x] T8: RPC getEvents (AC11). Check: VM + mock. Done: omv-rpc and rpc.php with a session.
+- [x] T9: View "Eventos", lang keys x6, links (AC11-AC13). Check: test-lang, mock screenshots, VM.
+  Done (plugin 0.20.0): page asks 30 days once a minute and filters by kind/period itself;
+  bursts merged within 10 min; stability table always 7 d; "Ver en OMV" per source (journal ->
+  system logs, docker -> compose containers, libvirt -> KVM); red container/VM/mirror issues
+  link to "Ver en Eventos". Mock: tmp/mock (getEvents sample week, EVCASE=spool).
 Phase 3: versions + disks
 - [ ] T10: apt history, omve-update, omve runs, pool/scrub/resilver changes (AC5, AC6).
 - [ ] T11: Docs (README, AGENTS, CONTEXT), OMVE 0.12.0, commit per phase.
