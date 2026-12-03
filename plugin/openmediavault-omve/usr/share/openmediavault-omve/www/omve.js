@@ -579,7 +579,7 @@ const FAILS = ["ct_restarted", "ct_died", "ct_oom", "ct_restart_crit", "ct_resta
 const SYS_BAD = ["unclean", "vm_crash", "unit_failed", "mirror_bad", "ct_restart_crit_fail"];
 // Where "Ver en OMV" goes for each source (OMV routes).
 const SRC_URL = { journal: "/diagnostics/system-logs/logs", docker: "/services/compose/containers",
-  libvirt: "/services/kvm/vm", apt: "/system/updatemgmt/updates" };
+  libvirt: "/services/kvm/vm", apt: "/system/updatemgmt/updates", zfs: "/storage/zfs/pools" };
 let evData = null, evAt = 0, evDays = 7, evKind = "all", lastContainers = [];
 
 // Text with a singular form: key_1 when n is 1 and that key exists.
@@ -617,8 +617,22 @@ function mergeBursts(list) {
 // Main text and grey detail of one event.
 function evText(e) {
   const v = e.v || {}, n = v.n || 1;
+  if (e.type === "apt") {    // one apt run: OMV upgrade first, else what it did
+    const main = v.omv ? t("ev_apt_omv", { omv: v.omv }) : v.up ? tn("ev_apt_up", v.up)
+      : v.inst ? tn("ev_apt_inst", v.inst) : tn("ev_apt_rm", v.rm);
+    const d = [];
+    if (v.omv) d.push(tn("ev_apt_up", v.up));
+    if (v.kernel) d.push(t("ev_d_kernel", { kernel: v.kernel }));
+    if (v.pkgs) d.push(v.pkgs);
+    return [main, d.join(" · ")];
+  }
   const main = tn("ev_" + e.type, n, v);
   const d = [];
+  if (e.type === "ct_image" && v.image) d.push(v.image);
+  if (e.type === "image_update_fail" && v.snapshot) d.push(t("ev_d_snapshot", { snap: v.snapshot }));
+  if (/_end$/.test(e.type) && v.errors) d.push(tn("ev_d_errors", v.errors));
+  if (/_end$/.test(e.type) && v.state === "CANCELED") d.push(t("ev_d_canceled"));
+  if (e.type === "pool_state") d.push(`${v.from} → ${v.to}`);
   if (["ssh_fail", "web_fail", "smb_fail"].includes(e.type) && v.user) d.push(t("ev_d_user", { user: v.user }));
   if (GROUPED.includes(e.type) && v.last && v.last - e.ts >= 60) d.push(t("ev_d_within", { m: Math.round((v.last - e.ts) / 60) }));
   if (["ssh_login", "web_login"].includes(e.type) && n > 1) d.push(t("ev_d_times", { n }));

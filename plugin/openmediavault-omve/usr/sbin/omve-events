@@ -44,7 +44,10 @@ OWN_TYPES = {
     "ct_restart_crit_fail": ("containers", "bad"),
     "alert_new": ("system", "warn"),
     "alert_fixed": ("system", "info"),
+    "omve_run": ("versions", "info"),
+    "image_update_fail": ("versions", "bad"),
 }
+APT_LOG = "/var/log/apt/history.log"
 # Types grouped within one run when type + user + ip are the same (v.n = how many).
 GROUPED = {"ssh_fail", "ssh_login", "web_fail", "web_login", "smb_fail", "sudo_fail"}
 MIRROR_BAD = {"failed", "not_prepared", "booted_from_mirror"}
@@ -198,6 +201,8 @@ def container_snapshot(inspect):
             "oom": bool(st.get("OOMKilled")),
             "restarts": c.get("RestartCount", 0),
             "health": (st.get("Health") or {}).get("Status") or "",
+            "image": (c.get("Config") or {}).get("Image") or "",
+            "imgid": (c.get("Image") or "")[:19],
         }
     return snap
 
@@ -223,9 +228,15 @@ def diff_containers(old, new, ts, exits=None):
     exits = exits or {}
     for name, n in sorted(new.items()):
         o = old.get(name)
-        if not o or o.get("id") != n["id"]:
+        if not o:
             continue
         src = "docker"
+        if o.get("id") != n["id"]:
+            # Recreated: an event only when its image changed (an update, by hand or automatic).
+            if o.get("imgid") and n.get("imgid") and o["imgid"] != n["imgid"]:
+                out.append(event(ts, "versions", "info", "ct_image", name,
+                                 {"name": name, "image": n.get("image", "")}, src, ""))
+            continue
         if n["finished"] != o.get("finished") and n["finished"] not in ("", DOCKER_ZERO):
             # It exited since the last run.
             restarts = n["restarts"] - o.get("restarts", 0)
@@ -248,6 +259,79 @@ def diff_containers(old, new, ts, exits=None):
                 out.append(event(ts, "containers", "warn", "ct_unhealthy", name, {"name": name}, src, ""))
             elif n["health"] == "healthy" and o.get("health") == "unhealthy":
                 out.append(event(ts, "containers", "info", "ct_healthy", name, {"name": name}, src, ""))
+    return out
+
+
+APT_PKG = re.compile(r"([^\s,()]+?)(?::[\w-]+)? \(([^)]*)\)")
+
+
+def parse_apt(text):
+    """Events from complete blocks of apt's history.log (Start-Date ... End-Date): one per apt
+    run with how many packages were upgraded / installed / removed, the OMV version change and
+    a new kernel. Returns (events, characters consumed up to the last complete block)."""
+    out, used = [], 0
+    for m in re.finditer(r"Start-Date: .*?\nEnd-Date: [^\n]*\n", text, re.S):
+        used = m.end()
+        block = dict(re.findall(r"^([A-Za-z-]+): (.*)$", m.group(0), re.M))
+        try:
+            ts = int(time.mktime(time.strptime(re.sub(r"\s+", " ", block.get("Start-Date", "")),
+                                               "%Y-%m-%d %H:%M:%S")))
+        except ValueError:
+            continue
+        up = APT_PKG.findall(block.get("Upgrade", ""))
+        inst = APT_PKG.findall(block.get("Install", ""))
+        rm = APT_PKG.findall(block.get("Remove", "")) + APT_PKG.findall(block.get("Purge", ""))
+        if not (up or inst or rm):
+            continue
+        v = {"up": len(up), "inst": len(inst), "rm": len(rm)}
+        for name, ver in up:
+            if name == "openmediavault":
+                old, _, new = ver.partition(", ")
+                v["omv"] = f"{old} → {new}"
+        kernels = [n for n, _ in inst if re.match(r"(proxmox-kernel|linux-image)-\d", n)]
+        if kernels:
+            v["kernel"] = kernels[0].split("-", 2)[-1]
+        names = [n for n, _ in up + inst + rm]
+        v["pkgs"] = ", ".join(names[:6]) + (" …" if len(names) > 6 else "")
+        out.append(event(ts, "versions", "info", "apt", "apt", v, "apt:history.log", block.get("Commandline", "")))
+    return out, used
+
+
+def pool_snapshot(status):
+    """Compact state per pool from `zpool status -j --json-int`."""
+    snap = {}
+    for name, p in ((status or {}).get("pools") or {}).items():
+        s = p.get("scan_stats") or {}
+        snap[name] = {"health": p.get("state") or "", "fn": s.get("function") or "",
+                      "scan": s.get("state") or "", "start": s.get("start_time") or 0,
+                      "end": s.get("end_time") or 0, "errors": s.get("errors") or 0}
+    return snap
+
+
+def diff_pools(old, new, ts):
+    """Disk events: pool state changes, scrub/resilver start and end (the detail stays in the
+    Discos view)."""
+    out = []
+    for name in sorted(set(old) - set(new)):
+        out.append(event(ts, "disks", "bad", "pool_state", name,
+                         {"pool": name, "from": old[name]["health"], "to": "MISSING"}, "zfs", ""))
+    for name, n in sorted(new.items()):
+        o = old.get(name)
+        if o is None:
+            continue
+        if n["health"] != o["health"]:
+            out.append(event(ts, "disks", "info" if n["health"] == "ONLINE" else "bad", "pool_state", name,
+                             {"pool": name, "from": o["health"], "to": n["health"]}, "zfs", ""))
+        kind = {"SCRUB": "scrub", "RESILVER": "resilver"}.get(n["fn"])
+        if not kind:
+            continue
+        if n["scan"] == "SCANNING" and n["start"] != o["start"]:
+            out.append(event(n["start"] or ts, "disks", "warn" if kind == "resilver" else "info",
+                             kind + "_start", name, {"pool": name}, "zfs", ""))
+        elif n["scan"] in ("FINISHED", "CANCELED") and (n["end"] != o["end"] or n["scan"] != o["scan"]):
+            v = {"pool": name, "errors": n["errors"], "state": n["scan"]}
+            out.append(event(n["end"] or ts, "disks", "warn" if n["errors"] else "info",
+                             kind + "_end", name, v, "zfs", ""))
     return out
 
 
@@ -555,6 +639,36 @@ def collect_mirror(state, now):
     return diff_mirror(old, new, now) if old is not None else []
 
 
+def collect_apt(state, now):
+    """Package changes from apt's history.log, from the saved inode + offset (log rotated =
+    new inode: read the new file from the start). First run: the whole current file."""
+    try:
+        st = os.stat(APT_LOG)
+    except OSError:
+        return []
+    cur = state.get("apt") or {}
+    off = cur.get("off", 0) if cur.get("ino") == st.st_ino and cur.get("off", 0) <= st.st_size else 0
+    with open(APT_LOG, "rb") as f:
+        f.seek(off)
+        data = f.read().decode("utf-8", "surrogateescape")     # exact byte count below
+    events, used = parse_apt(data)
+    state["apt"] = {"ino": st.st_ino, "off": off + len(data[:used].encode("utf-8", "surrogateescape"))}
+    return events
+
+
+def collect_pools(state, now):
+    """Pool state and scrub/resilver changes by comparing `zpool status` with the last run."""
+    if not os.path.exists("/usr/sbin/zpool"):
+        return []
+    out = run(["zpool", "status", "-j", "--json-int"])
+    if out is None:
+        return []
+    new = pool_snapshot(json.loads(out))
+    old = state.get("pools")
+    state["pools"] = new
+    return diff_pools(old, new, now) if old is not None else []
+
+
 def load_state():
     """Saved state of the last run ({} the first time)."""
     try:
@@ -592,7 +706,8 @@ def main():
     now = int(time.time())
     state = load_state()
     events = []
-    for collect in (collect_boot, collect_journal, collect_containers, collect_vms, collect_mirror):
+    for collect in (collect_boot, collect_journal, collect_containers, collect_vms, collect_mirror,
+                    collect_apt, collect_pools):
         try:
             events += collect(state, now)
         except Exception as e:     # one broken source must not stop the others

@@ -6,7 +6,7 @@ export LC_ALL=C.UTF-8     # tools' output (virsh, sshd, zpool...) is parsed: nev
 umask 022
 
 OMVE_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-OMVE_VERSION="0.11.0"
+OMVE_VERSION="0.12.0"
 OMVE_REBOOT=0
 OMVE_REBOOT_ADVISED=0
 OMVE_PROFILE_ARG=""
@@ -118,6 +118,10 @@ start_run() {
   log_init
   single_instance
   log "==== omve $OMVE_VERSION $1 ===="
+  # SpyTower "Eventos" records every run (structured journal entry read by omve-events).
+  printf 'MESSAGE=omve %s %s\nSYSLOG_IDENTIFIER=omve\nOMVE_EVENT=omve_run\nOMVE_OBJ=omve\nOMVE_V=%s\n' \
+    "$OMVE_VERSION" "$1" "$(jq -nc --arg c "$1" --arg v "$OMVE_VERSION" '{cmd: $c, version: $v}')" \
+    | logger --journald 2>/dev/null || true
 }
 
 # @description storage: run only Block 3 (pools, datasets, shares) — needs Blocks 1–2.

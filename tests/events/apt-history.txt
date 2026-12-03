@@ -1,0 +1,16 @@
+
+Start-Date: 2026-12-01  09:54:00
+Commandline: apt-get install -y -qq shellcheck
+Requested-By: sysadmin (1000)
+Install: shellcheck:amd64 (0.10.0-1)
+End-Date: 2026-12-01  09:54:04
+
+Start-Date: 2026-12-02  03:10:11
+Commandline: /usr/bin/apt-get --yes dist-upgrade
+Install: proxmox-kernel-6.17.14-1-pve-signed:amd64 (6.17.14-1, automatic)
+Upgrade: openmediavault:amd64 (8.1.1-1, 8.1.2-1), libc6:amd64 (2.41-12, 2.41-12+deb13u1), openssl:amd64 (3.5.4-1, 3.5.9-1)
+End-Date: 2026-12-02  03:11:40
+
+Start-Date: 2026-12-03  10:00:00
+Commandline: apt-get install half-written
+Install: something:amd64 (1.0)

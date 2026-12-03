@@ -96,9 +96,43 @@ def test_containers():
     check("containers: unhealthy / healthy again", ("e", "ct_unhealthy") in types and ("f", "ct_healthy") in types)
     check("containers: recreated or new = no event", not any(o in ("g", "h") for o, _ in types), types)
     snap = ev.container_snapshot([{"Name": "/x", "Id": "0123456789abcdef", "RestartCount": 2,
+                                   "Image": "sha256:abcdef0123456789abcdef", "Config": {"Image": "img:1"},
                                    "State": {"Running": True, "ExitCode": 0, "Health": {"Status": "starting"}}}])
     check("containers: snapshot from inspect", snap == {"x": {"id": "0123456789ab", "running": True, "started": "",
-          "finished": "", "exit": 0, "oom": False, "restarts": 2, "health": "starting"}}, snap)
+          "finished": "", "exit": 0, "oom": False, "restarts": 2, "health": "starting",
+          "image": "img:1", "imgid": "sha256:abcdef012345"}}, snap)
+
+
+def test_versions_disks():
+    """apt history, image changes, pool state and scrub."""
+    with open(os.path.join(HERE, "events", "apt-history.txt"), encoding="utf-8") as f:
+        text = f.read()
+    out, used = ev.parse_apt(text)
+    check("apt: two complete runs, the half-written one left for later",
+          len(out) == 2 and text[used:].lstrip().startswith("Start-Date: 2026-12-03"), (len(out), text[used:][:40]))
+    up = out[1]["v"]
+    check("apt: OMV version change, kernel, counts",
+          up.get("omv") == "8.1.1-1 → 8.1.2-1" and up.get("kernel") == "6.17.14-1-pve-signed:amd64".split(":")[0]
+          and up["up"] == 3 and up["inst"] == 1, up)
+    check("apt: commandline kept as raw", out[1]["raw"] == "/usr/bin/apt-get --yes dist-upgrade")
+    old = {"x": dict(ct(id_="aaa"), imgid="sha256:111", image="img:1"),
+           "y": dict(ct(id_="bbb"), imgid="sha256:222", image="img:2")}
+    new = {"x": dict(ct(id_="ccc"), imgid="sha256:999", image="img:1"),
+           "y": dict(ct(id_="ddd"), imgid="sha256:222", image="img:2")}
+    out = ev.diff_containers(old, new, 1)
+    check("containers: recreated with a new image = ct_image, same image = nothing",
+          [(e["obj"], e["type"], e["kind"]) for e in out] == [("x", "ct_image", "versions")], out)
+    p = lambda h="ONLINE", fn="SCRUB", sc="FINISHED", s=10, e=20, err=0: {"health": h, "fn": fn, "scan": sc, "start": s, "end": e, "errors": err}
+    old = {"tank": p(), "flash": p(), "gone": p(), "res": p(fn="RESILVER")}
+    new = {"tank": p(sc="SCANNING", s=30, e=20), "flash": p(h="DEGRADED", s=40, e=50, err=3),
+           "res": p(fn="RESILVER", sc="SCANNING", s=60)}
+    out = {(e["obj"], e["type"], e["level"]) for e in ev.diff_pools(old, new, 100)}
+    check("pools: scrub start, degraded, scrub end with errors, resilver, pool missing",
+          out == {("tank", "scrub_start", "info"), ("flash", "pool_state", "bad"), ("flash", "scrub_end", "warn"),
+                  ("res", "resilver_start", "warn"), ("gone", "pool_state", "bad")}, out)
+    snap = ev.pool_snapshot({"pools": {"tank": {"state": "ONLINE", "scan_stats": {"function": "SCRUB", "state": "FINISHED",
+                                                                                   "start_time": 1, "end_time": 2, "errors": 0}}}})
+    check("pools: snapshot from zpool status JSON", snap["tank"] == p(s=1, e=2), snap)
 
 
 def test_vms_mirror():
@@ -156,6 +190,7 @@ def test_storage():
 if __name__ == "__main__":
     test_journal()
     test_containers()
+    test_versions_disks()
     test_vms_mirror()
     test_storage()
     print(f"\n{len(failures)} failed" if failures else "\nall ok")

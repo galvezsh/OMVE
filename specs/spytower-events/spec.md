@@ -1,5 +1,5 @@
 # SpyTower "Eventos" — event history
-Status: approved 2026-12-03 (user: "pon con el desarrollo"); plan.md, tasks.md
+Status: done 2026-12-03 (plugin 0.21.0, OMVE 0.12.0; all phases tested on the VM); plan.md, tasks.md
 
 ## Goal
 OMV keeps few, shallow events and the raw logs are scattered. The owner wants ONE curated place

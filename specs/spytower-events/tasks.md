@@ -22,5 +22,11 @@ Phase 2: page
   system logs, docker -> compose containers, libvirt -> KVM); red container/VM/mirror issues
   link to "Ver en Eventos". Mock: tmp/mock (getEvents sample week, EVCASE=spool).
 Phase 3: versions + disks
-- [ ] T10: apt history, omve-update, omve runs, pool/scrub/resilver changes (AC5, AC6).
-- [ ] T11: Docs (README, AGENTS, CONTEXT), OMVE 0.12.0, commit per phase.
+- [x] T10: apt history, omve-update, omve runs, pool/scrub/resilver changes (AC5, AC6).
+  Done (plugin 0.21.0): apt history.log (inode + offset; first run = whole current file),
+  image changes from the container diff (same name, new image id: by hand or automatic),
+  omve-update logs only failed automatic updates, `omve` logs every changing run (start_run),
+  zpool status snapshot. VM: scrub, Vault disk offline (DEGRADED) / online (resilver, ONLINE),
+  container recreated with another image, apt purge. Alert events reworded "Aviso por correo:
+  …" (they record the notification, not the problem again).
+- [x] T11: Docs (README, AGENTS, CONTEXT), OMVE 0.12.0, commit per phase.

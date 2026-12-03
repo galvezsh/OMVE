@@ -180,7 +180,7 @@ Blocks 4, 5 and 7 can be turned off in the profile (`docker: {enabled: false}`, 
 - **System disk** card at the end of the Overview: the main disk and its mirror (model, size,
   serial number and `/dev` path, to check the right stick is plugged in), how often it is copied,
   the last good copy, what changed and the check.
-- Two views: **Overview** (everything at a glance) and **Disks**: each pool with its state, the
+- Three views: **Overview** (everything at a glance), **Events** (below) and **Disks**: each pool with its state, the
   last scrub or resilver right after it, and its disks grouped by mirror, with the ZFS errors (read / write / checksum) and
   SMART health (status, temperature, bad sectors, hours, whether it is asleep). If a pool has
   problems, the original ZFS message can be expanded and stays open when the page refreshes.
@@ -191,6 +191,29 @@ Blocks 4, 5 and 7 can be turned off in the profile (`docker: {enabled: false}`, 
   the last reading is shown). At the bottom of "Disks", a button opens OMV's SMART page.
 - Opens in a new tab from **SpyTower** in OMV's left menu or from the "Status" box of its card.
   To show the cards: Dashboard → settings icon → tick them.
+
+### Events: what happened, and when
+The **Events** view answers "what happened?" in one place, for the last 24 hours, 7 or 30 days:
+- **Security**: failed logins on the OMV web UI, SSH, Samba and sudo (with user and IP; bursts
+  grouped: "23 failed SSH attempts from X in 10 min"), accounts locked after failures, and who
+  logged in.
+- **Containers**: crashes with their exit code, restart loops, out of memory, stopped
+  responding / responding again, automatic restarts of essential (★) containers, image changes.
+  A **stability table** shows each container's failures over 7 days, so one that is "running
+  now" but kept falling does not go unnoticed.
+- **System**: unclean shutdowns (power cut, hang), boots, failed services, virtual machines
+  started, stopped or crashed, system disk mirror problems, alerts e-mailed.
+- **Versions**: package upgrades (OMV, kernel...), container image changes and `omve` runs, to
+  match a problem with the change that caused it.
+- **Disks**: only changes (pool state, scrub and resilver); the detail stays in the Disks view.
+
+Each event shows where it came from (hover it) and a "View in OMV ↗" link to the matching OMV
+page. Nothing new runs all the time: a small timer (`omve-events`, every minute) reads what the
+system already logs from where it stopped last time. Events are kept on a dataset marked
+`use: events` in the profile (an SSD pool is best; `owner: {mode: "0700"}`), one file per month,
+for `events.keep_months` months (12 by default). If that pool is missing they wait on the system
+disk and move there when it is back. OMVE also turns on Samba's log of failed logins, which OMV
+leaves off.
 
 ### E-mail alerts
 If a serious (red) problem appears, the server sends you an e-mail, reminds you every 12 h while
