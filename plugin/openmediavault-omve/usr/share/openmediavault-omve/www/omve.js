@@ -244,6 +244,71 @@ function renderStorage(list) {
 
 // What is wrong, in plain words (only when there is something). Yellow ones can be hidden until
 // the problem goes away; red ones stay. Hidden ones can be shown again.
+// System disk and its mirror (Block 8): two boxes (model · size, SN, /dev, state), the arrow
+// "copy to", then how often, the last good copy, what changed and the check.
+const everyText = (e) => String(e).replace(/^(\d+)m$/, "$1 min").replace(/^(\d+)h$/, "$1 h");
+function agoText(secs) {
+  const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600), m = Math.floor((secs % 3600) / 60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+}
+function diskBox(role, d, state, level, missing) {
+  const box = el("div", "dk" + (missing ? " miss" : ""));
+  const top = el("div", "top");
+  top.append(el("span", "role", role));
+  if (state) top.append(el("span", "pill " + level, state));
+  const ids = el("div", "ids", "SN ");
+  ids.append(el("b", null, (d && d.serial) || "?"), ` · ${(d && d.dev) || "—"}`);
+  box.append(top, el("div", "model", [d && d.model, d && d.size].filter(Boolean).join(" · ") || "—"), ids);
+  return box;
+}
+function renderSystem(sd, now) {
+  $("syscard").hidden = !sd || !sd.main;
+  if (!sd || !sd.main) return;
+  const m = sd.mirror;
+  const stale = m && m.present && sd.lastOk && sd.state !== "syncing" && now - sd.lastOk > 3 * sd.everySecs;
+  const failed = m && m.present && (["failed", "not_prepared"].includes(sd.state) || stale);
+  let pillKey = "sd_in_mirror", pillLevel = "ok";
+  if (!m) [pillKey, pillLevel] = ["sd_no_mirror", sd.warn ? "warn" : "none"];
+  else if (sd.state === "booted_from_mirror") [pillKey, pillLevel] = ["sd_booted", "bad"];
+  else if (!m.present) [pillKey, pillLevel] = ["sd_mirror_off", "warn"];
+  else if (failed) [pillKey, pillLevel] = ["sd_fail", "bad"];
+  else if (sd.state === "syncing") [pillKey, pillLevel] = ["sd_syncing", "none"];
+  else if (sd.state !== "ok") [pillKey, pillLevel] = ["sd_check_pending", "none"];
+  $("sdstate").className = "pill " + pillLevel;
+  $("sdstate").textContent = t(pillKey);
+
+  const boxes = [];
+  if (sd.state === "booted_from_mirror") {
+    boxes.push(diskBox(t("sd_running_mirror"), m, t("sd_connected"), "ok"));
+  } else {
+    boxes.push(diskBox(t("sd_main"), sd.main, t("sd_connected"), "ok"));
+    const arrow = el("div", "arrow");
+    arrow.append(el("b", null, "⇉"), t("sd_copy_to"));
+    if (!m) boxes.push(el("div", "dk miss none", t("sd_none_text")));
+    else if (!m.present) boxes.push(arrow, diskBox(t("sd_mirror_wait"), m, t("sd_not_connected"), "warn", true));
+    else if (failed) boxes.push(arrow, diskBox(t("sd_mirror_bad"), m, t("sd_error"), "bad"));
+    else boxes.push(arrow, diskBox(t("sd_mirror_ready"), m, t("sd_connected"), "ok"));
+  }
+  $("sysdisk").className = "sysdisk" + (boxes.length === 1 ? " single" : boxes.length === 2 ? " pair" : "");
+  $("sysdisk").replaceChildren(...boxes);
+
+  const facts = [];
+  const fact = (label, value, cls) => { const s = el("span", null, label + " "); s.append(el("b", cls, value)); facts.push(s); };
+  if (m && sd.state !== "booted_from_mirror") {
+    fact(t("sd_f_every"), t("sd_every_val", { e: everyText(sd.every) }));
+    const when = sd.lastOk
+      ? `${now - sd.lastOk < 86400 ? hhmm(sd.lastOk) : dayHour(sd.lastOk)} (${t("sd_ago", { t: agoText(now - sd.lastOk) })})`
+      : t("sd_never");
+    fact(t(failed ? "sd_f_last_ok" : "sd_f_last"), when);
+    if (sd.changed && !failed) fact(t("sd_f_changed"), sd.changed);
+    if (sd.check === "ok" && !failed) fact(t("sd_f_check"), t("sd_check_ok"));
+    else if (failed || sd.check === "failed") fact(t("sd_f_check"), t("sd_check_failed"), "t-bad");
+    else fact(t("sd_f_check"), t("sd_check_pending"));
+  }
+  $("sdfacts").replaceChildren(...facts);
+  $("sdfacts").hidden = facts.length === 0;
+}
+
 function renderIssues(list, hidden) {
   const box = $("issues");
   box.hidden = list.length === 0;
@@ -341,14 +406,14 @@ function renderPools(pools) {
   $("pools").replaceChildren(...pools.map((p) => {
     const card = el("section", "card");
     const h = el("h2", null, p.name + " ");
-    h.append(el("span", "pill " + (ZPILL[p.state] || "none"), p.stateText));
-    const head = el("div", "pool-head");
-    const bar = el("span", "bar " + (p.pct >= 90 ? "bad" : p.pct >= 80 ? "warn" : ""));
-    const fill = el("span"); fill.style.width = Math.min(100, p.pct) + "%"; bar.append(fill);
-    head.append(el("span", null, `${p.used} / ${p.size} (${p.pct} %)`), bar,
-      el("span", p.scanLevel === "warn" ? "t-warn" : null, p.scan));
-    if (p.dataErrors > 0) head.append(el("span", "t-bad", t("data_errors", { n: p.dataErrors })));
-    card.append(h, head);
+    h.append(el("span", "pill " + (ZPILL[p.state] || "none"), p.stateText),
+      el("span", "count" + (p.scanLevel === "warn" ? " t-warn" : ""), p.scan));
+    card.append(h);
+    if (p.dataErrors > 0) {
+      const head = el("div", "pool-head");
+      head.append(el("span", "t-bad", t("data_errors", { n: p.dataErrors })));
+      card.append(head);
+    }
     if (p.status) {
       const msg = el("div", "zfs-msg", t(p.level === "bad" ? "pool_incomplete" : "zfs_says"));
       const det = el("details");
@@ -541,6 +606,7 @@ async function load() {
     renderContainers(o.containers);
     renderVms(o.vms);
     renderStorage(o.storage);
+    renderSystem(o.system, o.time);
     if (view === "overview") loadHistory(false).catch(() => {});
     if (view === "disks") {
       const d = await rpc("Omve", "getDisks", { lang: LANG });

@@ -17,6 +17,7 @@ ROOT_LABEL=omve-mirror
 ESP_LABEL=OMVE-ESP
 START=$(date +%s)
 DISK=""
+MODEL=""; SERIAL=""; SIZE=0     # of the mirror disk, kept in the result so SpyTower can name it when unplugged
 
 # @description Print a line; from a terminal it also goes to the journal (as a service, systemd
 #   already stores stdout under the tag omve-mirror).
@@ -41,8 +42,10 @@ status_write() {
   mkdir -p "$(dirname "$STATUS")"
   tmp=$(mktemp "$STATUS.XXXX")
   jq --arg disk "$DISK" --arg state "$1" --arg error "${2:-}" --arg changed "${3:-}" \
-     --arg check "${4:-pending}" --argjson now "$now" --argjson start "$START" '
-    .disk = $disk | .state = $state | .error = $error | .check = $check
+     --arg check "${4:-pending}" --argjson now "$now" --argjson start "$START" \
+     --arg model "$MODEL" --arg serial "$SERIAL" --argjson size "${SIZE:-0}" '
+    .disk = $disk
+    | if $serial != "" then .model = $model | .serial = $serial | .size = $size else . end | .state = $state | .error = $error | .check = $check
     | .last_try = (if $state == "syncing" then .last_try else $now end)
     | if $state == "syncing" then .started = $start else . end
     | if $state == "ok" then .last_ok = $now | .changed = ($changed | tonumber) | .duration = ($now - $start) else . end
@@ -120,6 +123,7 @@ cmd_sync() {
   link="/dev/disk/by-id/$DISK"
   [[ -e "$link" ]] || fail missing "el disco espejo no está conectado" pending
   dev=$(readlink -f "$link")
+  MODEL=$(lsblk -dno MODEL "$dev" | xargs); SERIAL=$(lsblk -dno SERIAL "$dev" | xargs); SIZE=$(lsblk -bdno SIZE "$dev" | xargs)
   [[ "$(lsblk -dno TYPE "$dev")" == "disk" ]] || fail failed "$DISK no es un disco entero"
   [[ "$(basename "$dev")" != "$(root_disk)" ]] || \
     fail booted_from_mirror "el servidor ha arrancado desde el disco espejo: el principal falló o no arrancó"

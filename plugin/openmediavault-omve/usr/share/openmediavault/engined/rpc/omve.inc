@@ -637,6 +637,87 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     // ---- data ----------------------------------------------------------------------------
 
     /** Everything the OMVE page needs, in one call. */
+    /** Seconds of an interval like "30m" or "1h" (the mirror's EVERY); 3600 when unreadable. */
+    private function everySeconds(string $e): int
+    {
+        if (!preg_match('/^([0-9]+)([mh])$/', $e, $m)) return 3600;
+        return intval($m[1]) * ($m[2] === "h" ? 3600 : 60);
+    }
+
+    /** Model, serial, size and /dev path of a whole disk, or null. */
+    private function diskId(string $dev): ?array
+    {
+        $j = json_decode(implode("", $this->run(["lsblk", "-J", "-d", "-b", "-o", "NAME,MODEL,SERIAL,SIZE", $dev])), true);
+        $d = $j["blockdevices"][0] ?? null;
+        if (!$d) return null;
+        return ["model" => trim(strval($d["model"] ?? "")), "serial" => trim(strval($d["serial"] ?? "")),
+            "size" => $this->bytes(floatval($d["size"] ?? 0)), "dev" => "/dev/" . $d["name"]];
+    }
+
+    /**
+     * System disk and its mirror (OMVE Block 8): /etc/omve/mirror.conf (DISK, EVERY, WARN),
+     * the last result of omve-mirror (/var/lib/omve/mirror.json) and both disks as they are now.
+     * "booted" = the server runs from the mirror disk (the main one failed).
+     */
+    private function sysDisk(): array
+    {
+        $conf = [];
+        foreach (@file("/etc/omve/mirror.conf", FILE_IGNORE_NEW_LINES) ?: [] as $l) {
+            if (preg_match('/^([A-Z]+)=(.*)$/', $l, $m)) $conf[$m[1]] = trim($m[2]);
+        }
+        $st = json_decode(@file_get_contents("/var/lib/omve/mirror.json") ?: "{}", true) ?: [];
+        $root = trim($this->run(["findmnt", "-no", "SOURCE", "/"])[0] ?? "");
+        $pk = $root ? trim($this->run(["lsblk", "-no", "PKNAME", $root])[0] ?? "") : "";
+        $main = $pk ? $this->diskId("/dev/$pk") : null;
+        $id = strval($conf["DISK"] ?? "");
+        $mirror = null;
+        if ($id !== "") {
+            $link = "/dev/disk/by-id/" . basename($id);
+            $dev = file_exists($link) ? strval(realpath($link)) : "";
+            $mirror = $dev ? $this->diskId($dev) : null;
+            if (!$mirror) {   // unplugged: what the last sync saw
+                $mirror = ["model" => strval($st["model"] ?? ""), "serial" => strval($st["serial"] ?? ""),
+                    "size" => !empty($st["size"]) ? $this->bytes(floatval($st["size"])) : "", "dev" => ""];
+            }
+            $mirror["present"] = $dev !== "";
+        }
+        $booted = $mirror && $mirror["present"] && $main && $mirror["dev"] === $main["dev"];
+        $every = strval($conf["EVERY"] ?? "1h");
+        return [
+            "main" => $main,
+            "mirror" => $mirror,
+            "every" => $every,
+            "everySecs" => $this->everySeconds($every),
+            "warn" => ($conf["WARN"] ?? "1") === "1",
+            "state" => $booted ? "booted_from_mirror" : strval($st["state"] ?? "pending"),
+            "check" => strval($st["check"] ?? "pending"),
+            "error" => strval($st["error"] ?? ""),
+            "lastOk" => intval($st["last_ok"] ?? 0),
+            "lastTry" => intval($st["last_try"] ?? 0),
+            "changed" => isset($st["changed"]) ? $this->bytes(floatval($st["changed"])) : "",
+        ];
+    }
+
+    /** Issues of the system disk mirror (AC11). */
+    private function mirrorIssues(array $sd, callable $add): void
+    {
+        $m = $sd["mirror"];
+        if (!$m) {
+            if ($sd["warn"]) $add("sys:nomirror", "warn", $this->t("i_sys_nomirror"));
+            return;
+        }
+        $sn = $m["serial"] !== "" ? $m["serial"] : "?";
+        if ($sd["state"] === "booted_from_mirror") {
+            $add("sys:mirror:booted", "bad", $this->t("i_mirror_booted"));
+        } elseif (!$m["present"]) {
+            $add("sys:mirror:missing", "warn", $this->t("i_mirror_missing", ["sn" => $sn]));
+        } elseif (in_array($sd["state"], ["failed", "not_prepared"], true)) {
+            $add("sys:mirror:failed", "bad", $this->t("i_mirror_failed", ["sn" => $sn, "error" => $sd["error"]]));
+        } elseif ($sd["state"] !== "syncing" && $sd["lastOk"] > 0 && time() - $sd["lastOk"] > 3 * $sd["everySecs"]) {
+            $add("sys:mirror:stale", "bad", $this->t("i_mirror_stale", ["ago" => $this->duration(time() - $sd["lastOk"])]));
+        }
+    }
+
     public function getOverview($params, $context)
     {
         $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
@@ -646,7 +727,8 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         $containers = $this->getContainers([], $context);
         $vms = $this->getVms([], $context);
         $storage = $this->getStorage([], $context);
-        [$issues, $hidden] = $this->issues($info, $containers, $vms, $storage, true);
+        $sys = $this->sysDisk();
+        [$issues, $hidden] = $this->issues($info, $containers, $vms, $storage, true, $sys);
         return [
             "hostname" => strval($info["hostname"] ?? gethostname()),
             "time" => time(),
@@ -656,6 +738,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             "containers" => $containers,
             "vms" => $vms,
             "storage" => $storage,
+            "system" => $sys,
             // Who is logged in, as OMV's own login returns it: the page hands it to the OMV tabs
             // it opens (OMV's web UI keeps it per browser tab). Only admins reach this method.
             "session" => [
@@ -701,7 +784,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
      * Each issue: id (stable while the problem lasts), level, text. With $prune, dismissals of
      * problems that are gone are forgotten, so a problem that comes back shows up again.
      */
-    private function issues(array $info, array $containers, array $vms, array $storage, bool $prune): array
+    private function issues(array $info, array $containers, array $vms, array $storage, bool $prune, ?array $sys = null): array
     {
         $all = [];
         $add = function (string $id, string $level, string $text, string $url = "", string $linkText = "") use (&$all) {
@@ -734,6 +817,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             if ($d["level"] === "bad") $add("disk:$n:full", "bad", $this->t("i_full", ["n" => $n, "pct" => $d["pct"]]));
             elseif ($d["level"] === "warn") $add("disk:$n:filling", "warn", $this->t("i_filling", ["n" => $n, "pct" => $d["pct"]]));
         }
+        $this->mirrorIssues($sys ?? $this->sysDisk(), $add);
         // Container image updates (omve-update): failed automatic updates are red; new versions
         // of containers not updated automatically are yellow.
         $u = json_decode(@file_get_contents("/var/lib/omve/updates.json") ?: "{}", true) ?: [];

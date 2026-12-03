@@ -33,12 +33,12 @@ as an extra, all in **a single system**.
 OMVE does not replace OpenMediaVault: it installs, configures and extends it with OMV's own
 tools, so everything is still managed from its web UI.
 
-> Status: all 7 blocks are tested end to end in a virtual machine (including a fresh install).
+> Status: all 8 blocks are tested end to end in a virtual machine (including a fresh install).
 > The `omve` command's own messages are in Spanish for now; SpyTower speaks 6 languages.
 
 ## Before you start (by hand)
-1. Install OMV 8 from the official ISO on the system USB stick, **with the data disks
-   disconnected** (the installer wipes the disk you choose).
+1. Install OMV 8 from the official ISO on the system disk (a USB stick, SSD or NVMe), **with the
+   data disks and the future mirror disk disconnected** (the installer wipes the disk you choose).
 2. That's it: OMVE updates the system and installs omv-extras, the Proxmox kernel and everything
    else.
 
@@ -49,15 +49,16 @@ file; start from `profiles/example.yaml`). As root:
 ```
 /root/omve/omve status  --profile /root/server.yaml   # check, without changing anything
 /root/omve/omve install --profile /root/server.yaml   # stage 1: reboots when done
-/root/omve/omve install                             # stage 2: blocks 2 to 7 (remembers the profile)
+/root/omve/omve install                             # stage 2: blocks 2 to 8 (remembers the profile)
 /root/omve/omve storage --dry-run                   # see what block 3 would do, touching nothing
 /root/omve/omve storage                             # run block 3 again on its own
 /root/omve/omve health                              # run block 6 again on its own
+/root/omve/omve system-mirror                       # run block 8 (system disk mirror) on its own
 ```
 
 Options: `--profile PROFILE`, `--reboot` (reboots by itself only when needed), `--yes` (answers
 "yes"; never to the SSH key question or to wiping disks), `--confirm-ssh-keys` (when you already
-log in with a key: turns off SSH passwords), `--dry-run` (`storage` only).
+log in with a key: turns off SSH passwords), `--dry-run` (`storage` and `system-mirror`).
 
 It is safe to run again: every step checks first and only changes what is missing.
 
@@ -84,8 +85,10 @@ Log of everything it does: `/var/log/omve/omve.log` (only root can read it).
   after the reboot it removes the Debian kernels.
 - ZFS built into the kernel (nothing to compile), ZFS ARC cache limited to half the RAM, ZRAM
   (compressed swap in RAM), tools and packages for your CPU/GPU.
-- If the system is on a USB stick: writecache, no swap on the stick, `noatime`, a capped journal
-  and the removable EFI path (a cloned stick boots on any machine).
+- Care for the system disk, whatever it is (USB stick, SSD, NVMe or even a hard disk, which can
+  then stay stopped longer): writecache, no swap on it (ZRAM instead), `noatime`, a capped
+  journal and the removable EFI path (a copy of the disk boots on any machine).
+  `system: {care: false}` leaves the disk as OMV installed it.
 
 **2 · Identity and access**
 - Your administrator (`sysadmin` by default): SSH with a key only, `sudo` with a password, OMV web
@@ -174,8 +177,11 @@ Blocks 4, 5 and 7 can be turned off in the profile (`docker: {enabled: false}`, 
 - **Languages**: Spanish, English, Portuguese, French, German and Italian. The page uses the
   language set in the OMV web UI; the e-mails and the OMV dashboard cards use the profile's
   (`language`). To add a language, just translate a copy of `plugin/.../www/lang/en.json`.
+- **System disk** card at the end of the Overview: the main disk and its mirror (model, size,
+  serial number and `/dev` path, to check the right stick is plugged in), how often it is copied,
+  the last good copy, what changed and the check.
 - Two views: **Overview** (everything at a glance) and **Disks**: each pool with its state, the
-  last scrub and its disks grouped by mirror, with the ZFS errors (read / write / checksum) and
+  last scrub or resilver right after it, and its disks grouped by mirror, with the ZFS errors (read / write / checksum) and
   SMART health (status, temperature, bad sectors, hours, whether it is asleep). If a pool has
   problems, the original ZFS message can be expanded and stays open when the page refreshes.
 - Disk alerts: pool degraded or faulted (naming the disk), disk with ZFS errors, damaged files,
@@ -209,6 +215,24 @@ Every day it checks for new versions. Services with the label `omve.update: "aut
 themselves every 14 days (`/etc/default/omve-update`), with a ZFS snapshot first and a check that
 they come back healthy; if not, you get an e-mail explaining how to roll back. The rest only show
 up as a yellow notice in SpyTower and you update them yourself from Compose.
+
+**8 · System disk mirror** (`omve system-mirror` runs only this block again)
+- OMV boots from **one** disk: if it dies, the server does not boot until you reinstall. With
+  `system.mirror.disk` (a second disk always plugged in, by its `/dev/disk/by-id/` name) OMVE
+  keeps it as a **bootable copy** of the system: every hour by default (`every`: 15m to 24h),
+  copying only what changed (little wear on a USB stick).
+- The copy has its own identifiers, so both disks can stay plugged in; the computer's firmware
+  boots from it when the main one fails (put both in the boot order). Tested by removing the main
+  disk: the server boots from the mirror as if nothing happened.
+- The first time the disk is erased: if it holds anything, OMVE shows its model, size and serial
+  number and asks you to type the last 4 characters of the serial (in a terminal). A sync never
+  formats anything, and never writes when the server is running **from** the mirror.
+- After each copy it checks the mirror can boot on its own (its fstab, GRUB, kernels, EFI loader).
+  SpyTower shows both disks and the last copy, and warns: no mirror (yellow, `warn: false` hides
+  it), mirror unplugged (yellow), copy or check failed, no good copy for 3 intervals, or server
+  booted from the mirror (red, with an e-mail).
+- A smaller replacement disk works too: it only needs the space the system uses plus 2.5 GiB.
+  Put the new disk's name in the profile and run `omve system-mirror`.
 
 ## Security: what OMVE does and what is up to you
 What it takes care of:

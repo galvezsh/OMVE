@@ -1,5 +1,5 @@
 # Block 8 — System disk care and mirror
-Status: approved (user, 2026-12-03: "aplica todos los cambios"; design and mockups agreed 2026-12-02)
+Status: done (tested on the VM 2026-12-03)
 
 ## Goal
 The server boots from ONE disk (USB stick, SSD, NVMe or even an HDD). If it dies, the server does
@@ -57,3 +57,16 @@ entries (the firmware boots the mirror from its removable EFI path), copying the
 
 ## Open questions
 None (name of the card stays "Disco de sistema" unless the user changes it).
+
+## Verified on the VM (2026-12-03, second USB disk "ESPEJO0001")
+- Empty disk prepared without questions; first sync 5 GB in 4-6 min, next ones ~60-150 MB in ~1 min.
+- Main disk removed, boot order 2 = mirror: the VM booted from the mirror, all services running,
+  pools ONLINE; sync and `omve system-mirror` refused to write (booted_from_mirror). Main disk
+  back: next sync OK.
+- Mirror unplugged live → `missing` + yellow issue with its SN; label broken → `not_prepared` +
+  red issue in getAlerts (e-mail); re-prepare: no terminal → refused, wrong 4 characters →
+  refused, right ones → prepared and synced. Profile without disk → timer removed + yellow issue;
+  `every` 30m → timer updated. Re-run of `omve install`: only a sync. shellcheck clean.
+- SpyTower: card in the 5 states and the Discos header checked with the real VM data (mock page).
+## Not verified
+Real hardware (firmware boot order with two Kingston sticks); a real write error on the mirror.

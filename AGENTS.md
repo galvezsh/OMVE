@@ -16,8 +16,10 @@ lib/profile_check.py validates the merged config (JSON on stdin) before any chan
                      name/path/number that reaches a root command is checked here
 lib/common.sh        logging, prompts, state file, run/try helpers
 lib/<area>.sh        one file per area: preflight, kernel, zfs, packages (omv-extras), memory,
-                     usb, identity, ssh, banner, storage (B3), docker (B4), virt (B5), health (B6),
-                     dashboard (B7)
+                     sysdisk (system disk care), identity, ssh, banner, storage (B3), docker (B4),
+                     virt (B5), health (B6), dashboard (B7), mirror (B8)
+sbin/omve-mirror     standalone script installed on the server by B8 (/usr/local/sbin): syncs the
+                     system disk mirror (timer), result in /var/lib/omve/mirror.json
 specs/block-N-*/     spec.md, plan.md, tasks.md per block (user calls them "bloques")
 stacks/<svc>/        hardened compose.yaml + .env.example per service (see stacks/README.md)
 plugin/openmediavault-omve/  own OMV plugin (dashboard): DEBIAN/ + files at their install paths
@@ -29,6 +31,8 @@ tests/test-lang.py           checks SpyTower's language files (www/lang/*.json) 
 ```
 
 - State lives on the server in `/var/lib/omve/state` (stage done, reboot pending).
+- No compatibility with old profile keys or old installs (user's choice 2026-12-03: nobody else
+  has profiles yet): rename keys freely and update tmp/perfil-vm and the private profile.
 - Log: `/var/log/omve/omve.log` (dir 0700, file 0600). One run at a time: flock on /run/omve.lock.
 - `omve` exports LC_ALL=C.UTF-8: tool output (virsh, sshd -T, zpool...) is parsed, never localized.
 
@@ -76,7 +80,8 @@ Each lib file starts with `# @file name.sh` and `# @brief one line`.
 ## Testing
 Test VM `omve-test` on the dev laptop (libvirt `qemu:///system`): 8 GiB RAM, 4 vCPU with
 host-passthrough (nested virt), UEFI without Secure Boot, system disk on USB bus (64 GiB),
-6 SATA disks of 16 GiB for two test pools (2x2 mirrors + 1 mirror).
+6 SATA disks of 16 GiB for two test pools (2x2 mirrors + 1 mirror), and a second USB disk of
+16 GiB (serial ESPEJO0001, boot order 2) as the system disk mirror (B8).
 Take a libvirt snapshot before each stage test so it can be rolled back (VM shut off).
 shellcheck is not installed on the laptop: run it inside the VM (`apt install shellcheck`).
 Full test = revert snapshot `limpio-sin-extras`, copy repo to /root/omve + profile + secrets
