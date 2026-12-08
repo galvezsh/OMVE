@@ -25,7 +25,8 @@ dataset_mount_for() {
 # @arg $1 string Use.
 # @stdout The share name, or nothing.
 dataset_share_for() {
-  jq -r --arg u "$1" '[.datasets // [] | .[] | select(.use == $u) | .share.name // empty][0] // empty' <<< "$OMVE_CFG"
+  jq -r --arg u "$1" '[(.datasets // [] | .[]), (if .array.enabled == true then .array.folders[] else empty end)
+    | select(.use == $u) | .share.name // empty][0] // empty' <<< "$OMVE_CFG"
 }
 
 # @description Hardened daemon settings, with data-root when given.
@@ -64,7 +65,7 @@ configure_compose_plugin() {
   share=$(dataset_share_for compose)
   if [[ -n "$share" ]]; then
     uuid=$(share_uuid "$share")
-    [[ -n "$uuid" ]] || die "No existe la carpeta compartida '$share' para Compose (¿bloque 3 hecho?)"
+    [[ -n "$uuid" ]] || die "Shared folder '$share' for Compose does not exist (block 3 done?)"
   fi
   cfg=$(omv_rpc Compose get)
   keys=$(python3 -c 'import json;print(json.dumps([k for x in json.load(open("/usr/share/openmediavault/datamodels/rpc.compose.json")) if x["id"]=="rpc.compose.set" for k in x["params"]["properties"]]))')
@@ -74,7 +75,7 @@ configure_compose_plugin() {
     omv_rpc Compose set "$want" >/dev/null
   fi
   # shellcheck disable=SC2016  # the quotes around $share are text, inside double quotes
-  ok "Plugin de Compose: daemon.json en manos de OMVE${share:+, carpeta de Compose '$share'}"
+  ok "Compose plugin: daemon.json left to OMVE${share:+, Compose folder '$share'}"
 }
 
 # @description Write and validate daemon.json; restore the old one if invalid.
@@ -83,7 +84,7 @@ write_daemon_json() {
   local want backup
   want=$(docker_daemon_config "${1:-}")
   if [[ -f "$OMVE_DOCKER_DAEMON_JSON" ]] && [[ "$(jq -S . "$OMVE_DOCKER_DAEMON_JSON" 2>/dev/null)" == "$(jq -S . <<< "$want")" ]]; then
-    ok "daemon.json endurecido ya en su sitio"
+    ok "Hardened daemon.json already in place"
     return 0
   fi
   mkdir -p "$(dirname "$OMVE_DOCKER_DAEMON_JSON")"
@@ -94,11 +95,11 @@ write_daemon_json() {
   if ! dockerd --validate --config-file "$OMVE_DOCKER_DAEMON_JSON" >> "$OMVE_LOG_FILE" 2>&1; then
     [[ -s "$backup" ]] && cp -a "$backup" "$OMVE_DOCKER_DAEMON_JSON"
     rm -f "$backup"
-    die "daemon.json no es válido según dockerd; se ha restaurado el anterior"
+    die "dockerd says daemon.json is not valid; the previous one was restored"
   fi
   rm -f "$backup"
   OMVE_DOCKER_RESTART=1
-  ok "daemon.json endurecido: no-new-privileges, parada limpia de contenedores al apagar, logs rotados, icc y userland-proxy desactivados${1:+, datos en $1}"
+  ok "Hardened daemon.json: no-new-privileges, clean container stop at power-off, rotated logs, icc and userland-proxy off${1:+, data in $1}"
 }
 
 # @description Start Docker only after the ZFS pools are imported and mounted (and its data-root).
@@ -113,7 +114,7 @@ write_docker_dropin() {
     run systemctl daemon-reload
     OMVE_DOCKER_RESTART=1
   fi
-  ok "Docker arrancará siempre después de montar los pools ZFS"
+  ok "Docker always starts after the ZFS pools are mounted"
 }
 
 # @description True if /var/lib/docker holds no containers, images or volumes (only Docker's own metadata).
@@ -130,9 +131,9 @@ clean_usb_docker_root() {
   [[ -d /var/lib/docker ]] || return 0
   if docker_root_empty; then
     run rm -rf /var/lib/docker
-    ok "Quitado /var/lib/docker vacío del disco de sistema"
+    ok "Removed the empty /var/lib/docker from the system disk"
   else
-    warn "/var/lib/docker tiene imágenes o contenedores: no se borra (muévelo a mano si hace falta)"
+    warn "/var/lib/docker has images or containers: not deleted (move it by hand if needed)"
   fi
 }
 
@@ -144,7 +145,7 @@ park_docker() {
     if systemctl is-enabled --quiet "$unit" 2>/dev/null; then run systemctl disable "$unit"; fi
   done
   clean_usb_docker_root
-  warn "El perfil no tiene un dataset 'use: docker-data': Docker queda parado para no escribir en el disco de sistema"
+  warn "The profile has no 'use: docker-data' dataset: Docker stays stopped so it does not write to the system disk"
 }
 
 # @description Enable and (re)start Docker with its data on the pool, then check where it writes.
@@ -156,27 +157,27 @@ start_docker() {
   run systemctl enable containerd.service docker.socket docker.service
   run systemctl start docker.service
   root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)
-  [[ "$root" == "$1" ]] || die "Docker no usa $1 (usa '${root:-nada}')"
-  ok "Docker en marcha, con sus imágenes y contenedores en $1"
+  [[ "$root" == "$1" ]] || die "Docker does not use $1 (it uses '${root:-nothing}')"
+  ok "Docker running, with its images and containers in $1"
 }
 
 # @description Nobody may be in the docker group (it equals root without a password).
 check_docker_group() {
   local members
   members=$(getent group docker | cut -d: -f4)
-  [[ -z "$members" ]] || die "El grupo docker tiene miembros ($members): equivale a root sin contraseña. Quítalos."
-  ok "Grupo docker vacío: Docker solo con sudo"
+  [[ -z "$members" ]] || die "The docker group has members ($members): that is root without a password. Remove them."
+  ok "Empty docker group: Docker only with sudo"
 }
 
 # @description Block 4 entry point.
 setup_docker() {
-  title "Bloque 4: Docker"
+  title "Block 4: Docker"
   local root
   OMVE_DOCKER_RESTART=0
   install_compose_plugin
   configure_compose_plugin          # before applying: else the plugin starts Docker on the USB
   omv_apply                         # the plugin installs docker-ce here
-  pkg_installed docker-ce || die "El plugin de Compose no ha instalado docker-ce"
+  pkg_installed docker-ce || die "The Compose plugin did not install docker-ce"
   check_docker_group
   root=$(dataset_mount_for docker-data)
   write_daemon_json "$root"
@@ -185,7 +186,7 @@ setup_docker() {
     if (( OMVE_DOCKER_RESTART )) || ! systemctl is-active --quiet docker; then
       start_docker "$root"
     else
-      ok "Docker en marcha, con sus datos en $root"
+      ok "Docker running, with its data in $root"
     fi
   else
     park_docker

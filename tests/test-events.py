@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks omve-events (SpyTower "Eventos" collector): journal parsers on sample lines taken from
-the test VM (tests/events/, generic names), grouping, container/VM/mirror diffs and storage
+the test VM (tests/events/, generic names), grouping, container/VM diffs and storage
 (month files, spool, gzip, retention) in a temporary folder. Run: python3 tests/test-events.py"""
 import gzip
 import json
@@ -135,16 +135,13 @@ def test_versions_disks():
     check("pools: snapshot from zpool status JSON", snap["tank"] == p(s=1, e=2), snap)
 
 
-def test_vms_mirror():
-    """VM and mirror diffs."""
+def test_vms():
+    """VM diffs."""
     old = {"a": "running (booted)", "b": "running (booted)", "c": "shut off (shutdown)", "d": "running (booted)"}
     new = {"a": "shut off (crashed)", "b": "shut off (shutdown)", "c": "running (booted)", "d": "running (booted)"}
     t = {(e["obj"], e["type"], e["level"]) for e in ev.diff_vms(old, new, 1)}
     check("vms: crash / stop / start, unchanged = nothing",
           t == {("a", "vm_crash", "bad"), ("b", "vm_stop", "info"), ("c", "vm_start", "info")}, t)
-    check("mirror: ok -> failed is bad", [e["type"] for e in ev.diff_mirror("ok", {"state": "failed"}, 1)] == ["mirror_bad"])
-    check("mirror: failed -> ok", [e["type"] for e in ev.diff_mirror("failed", {"state": "ok"}, 1)] == ["mirror_ok"])
-    check("mirror: syncing -> ok = nothing", ev.diff_mirror("syncing", {"state": "ok"}, 1) == [])
 
 
 def test_storage():
@@ -191,7 +188,7 @@ if __name__ == "__main__":
     test_journal()
     test_containers()
     test_versions_disks()
-    test_vms_mirror()
+    test_vms()
     test_storage()
     print(f"\n{len(failures)} failed" if failures else "\nall ok")
     sys.exit(1 if failures else 0)

@@ -50,5 +50,16 @@
         "id": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,200}$", "required": true }
       }
     }
+  },
+  {
+    "type": "rpc",
+    "id": "rpc.omve.ackevents",
+    "params": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["security", "containers", "system"], "required": true },
+        "upTo": { "type": "integer", "minimum": 0, "required": true }
+      }
+    }
   }
 ]

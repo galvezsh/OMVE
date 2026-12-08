@@ -35,7 +35,7 @@
       <h2 data-i18n="login_title">Log in</h2>
       <p class="hint" data-i18n="login_hint">With your openmediavault administrator account.</p>
       <label><span data-i18n="username">User</span><input id="user" autocomplete="username" required></label>
-      <label><span data-i18n="password">Password</span><input id="pass" type="password" autocomplete="current-password" required></label>
+      <label><span data-i18n="password">Password</span><span class="pw"><input id="pass" type="password" autocomplete="current-password" required><button type="button" id="pwshow" class="eye" aria-pressed="false" data-i18n-title="show_password" title="Show password"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path class="slash" d="M4 4l16 16" stroke="currentColor" stroke-width="1.8"/></svg></button></span></label>
       <button type="submit" data-i18n="login_button">Log in</button>
       <p id="loginerr" class="err" hidden></p>
     </form>
@@ -63,7 +63,7 @@
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" id="ctcard">
         <h2><span data-i18n="containers">Containers</span> <span id="ccount" class="count"></span><a class="goto" href="/#/services/compose/containers" target="omv" data-i18n="open_omv">Open in OMV ↗</a></h2>
         <table class="table">
           <thead><tr><th data-i18n="th_name">Name</th><th data-i18n="th_state">State</th><th data-i18n="th_health">Health</th><th data-i18n="th_autostart">Autostart</th><th data-i18n="th_since">Up for</th><th class="num">CPU</th><th class="num">RAM</th></tr></thead>
@@ -72,8 +72,8 @@
         <p id="cempty" class="empty" hidden data-i18n="no_containers">Docker stopped or no containers.</p>
       </section>
 
-      <div class="cols">
-        <section class="card">
+      <div class="cols" id="cols">
+        <section class="card" id="vmcard">
           <h2><span data-i18n="vms">Virtual machines</span> <span id="vcount" class="count"></span><a class="goto" href="/#/services/kvm/vm" target="omv" data-i18n="open_omv">Open in OMV ↗</a></h2>
           <table class="table">
             <thead><tr><th data-i18n="th_name">Name</th><th data-i18n="th_state">State</th><th data-i18n="th_autostart">Autostart</th><th class="num">vCPU</th><th class="num">RAM</th></tr></thead>
@@ -82,7 +82,7 @@
           <p id="vempty" class="empty" hidden data-i18n="no_vms">No virtual machines.</p>
         </section>
         <section class="card">
-          <h2><span data-i18n="storage">Storage</span><a class="goto" href="/#/storage/zfs/pools" target="omv" data-i18n="open_omv">Open in OMV ↗</a></h2>
+          <h2><span data-i18n="storage">Storage</span><a class="goto" href="/#/storage/filesystems" target="omv" data-i18n="open_omv">Open in OMV ↗</a></h2>
           <div id="storage" class="bars"></div>
         </section>
       </div>
@@ -91,18 +91,22 @@
         <div id="sysdisk" class="sysdisk"></div>
         <div id="sdfacts" class="facts"></div>
       </section>
+      <div id="backup" hidden></div>
     </div>
 
     <div id="view-disks" class="session-only" hidden>
-      <div id="pools"></div>
+      <!-- Groups, each only when it has something: ZFS pools, arrays, other disks. -->
+      <div class="group" id="g-zfs" hidden><h3>ZFS</h3><div id="pools"></div></div>
+      <div class="group" id="g-array" hidden><h3 data-i18n="g_arrays">Arrays</h3><div id="bulk"></div></div>
+      <div class="group" id="g-others" hidden><h3><span data-i18n="other_disks">Other disks</span> <span class="count" data-i18n="outside_pools">outside the pools and array</span></h3>
       <section class="card">
-        <h2><span data-i18n="other_disks">Other disks</span> <span class="count" data-i18n="outside_pools">outside the pools</span></h2>
         <table class="table disks">
           <thead><tr><th data-i18n="th_disk">Disk</th><th data-i18n="th_type">Type</th><th>SMART</th><th class="num" data-i18n="th_temp">Temp.</th><th class="num" data-i18n="th_sectors">Bad sectors</th><th class="num" data-i18n="th_hours">Hours</th><th data-i18n="th_notes">Notes</th></tr></thead>
           <tbody id="others"></tbody>
         </table>
         <p id="oempty" class="empty" hidden data-i18n="none">None.</p>
       </section>
+      </div>
       <div class="foot">
         <span id="smartfoot"></span>
         <a class="goto button" href="/#/storage/smart/devices" target="omv" data-i18n="smart_button">SMART in OMV ↗</a>
@@ -117,7 +121,7 @@
       </div>
       <div id="evnotice" class="notice" hidden></div>
       <section class="tiles evtiles" id="evtiles"></section>
-      <section class="card">
+      <section class="card" id="evstabcard">
         <h2><span data-i18n="ev_stability">Container stability</span> <span class="count" data-i18n="ev_stability_sub">restarts in 7 days</span></h2>
         <table class="table evstab">
           <thead><tr><th data-i18n="th_name">Name</th><th data-i18n="ev_th_now">Now</th><th class="num">24 h</th><th class="num" data-i18n="days7">7 days</th><th data-i18n="ev_th_perday">Per day (7 d)</th><th data-i18n="ev_th_last">Last failure</th></tr></thead>

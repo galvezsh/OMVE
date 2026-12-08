@@ -14,37 +14,52 @@ pool_disks() {
   zpool status -P "$1" 2>/dev/null | awk '$1 ~ "^/dev/disk/by-id/" {print $1}' | sed -E 's/-part[0-9]+$//' | sort -u
 }
 
+# @description Whole-disk by-id paths of the array tier (data and parity), if it is on.
+# @stdout One /dev/disk/by-id/... path per line.
+array_disk_paths() {
+  array_on || return 0
+  # shellcheck disable=SC2153  # OMVE_CFG is set by config.sh
+  jq -r '.array.data[], .array.parity[] | "/dev/disk/by-id/" + .' <<< "$OMVE_CFG"
+}
+
+# @description Every disk OMVE watches: pool members and array disks.
+# @stdout One /dev/disk/by-id/... path per line.
+watched_disks() {
+  local pool
+  for pool in $(cfg_json '.pools' | jq -r '.name'); do pool_disks "$pool"; done
+  array_disk_paths
+}
+
 # @description Kernel device (/dev/sdX) of a by-id path.
 # @arg $1 string /dev/disk/by-id/... path.
 # @stdout The /dev/sdX path.
 dev_of() { readlink -f "$1"; }
 
-# @description SMART on, not waking sleeping disks; every pool disk monitored; short weekly and
-#   long monthly self-tests.
+# @description SMART on, not waking sleeping disks; every pool and array disk monitored; short
+#   weekly and long monthly self-tests.
 setup_smart() {
-  local s disk dev jobs pool t
+  local s disk dev jobs t
   s=$(omv_rpc Smart getSettings)
   if [[ "$(jq -r '.enable' <<< "$s")" != "true" || "$(jq -r '.powermode' <<< "$s")" != "standby" ]]; then
     omv_rpc Smart setSettings "$(jq -c '{enable: true, interval: 1800, powermode: "standby", tempdiff: (.tempdiff // 0), tempmax: (.tempmax // 0)}' <<< "$s")" >/dev/null
   fi
   jobs=$(omv-confdbadm read conf.service.smartmontools.job)
-  for pool in $(cfg_json '.pools' | jq -r '.name'); do
-    for disk in $(pool_disks "$pool"); do
-      dev=$(dev_of "$disk")
-      omv_rpc_try Smart setDeviceSettings "$(jq -nc --arg u "$OMVE_NEW_UUID" --arg d "$dev" '{uuid: $u, devicefile: $d, enable: true}')" >/dev/null 2>&1 \
-        || warn "SMART no disponible en $disk (habitual en discos virtuales)"
-      for t in S L; do
-        jq -e --arg c "$OMVE_TAG $t $(basename "$disk")" '.[] | select(.comment == $c)' <<< "$jobs" >/dev/null && continue
-        omv_rpc_try Smart setScheduledTest "$(jq -nc --arg u "$OMVE_NEW_UUID" --arg d "$dev" --arg t "$t" --arg c "$OMVE_TAG $t $(basename "$disk")" \
-          '{uuid: $u, enable: true, devicefile: $d, type: $t, comment: $c, month: "*",
-            hour: (if $t == "S" then "03" else "04" end),
-            dayofmonth: (if $t == "S" then "*" else "01" end),
-            dayofweek: (if $t == "S" then "7" else "*" end)}')" >/dev/null 2>&1 \
-          || warn "No se pudo programar la prueba SMART $t de $disk"
-      done
+  for disk in $(watched_disks); do
+    [[ -e "$disk" ]] || continue
+    dev=$(dev_of "$disk")
+    omv_rpc_try Smart setDeviceSettings "$(jq -nc --arg u "$OMVE_NEW_UUID" --arg d "$dev" '{uuid: $u, devicefile: $d, enable: true}')" >/dev/null 2>&1 \
+      || warn "SMART not available on $disk (usual on virtual disks)"
+    for t in S L; do
+      jq -e --arg c "$OMVE_TAG $t $(basename "$disk")" '.[] | select(.comment == $c)' <<< "$jobs" >/dev/null && continue
+      omv_rpc_try Smart setScheduledTest "$(jq -nc --arg u "$OMVE_NEW_UUID" --arg d "$dev" --arg t "$t" --arg c "$OMVE_TAG $t $(basename "$disk")" \
+        '{uuid: $u, enable: true, devicefile: $d, type: $t, comment: $c, month: "*",
+          hour: (if $t == "S" then "03" else "04" end),
+          dayofmonth: (if $t == "S" then "*" else "01" end),
+          dayofweek: (if $t == "S" then "7" else "*" end)}')" >/dev/null 2>&1 \
+        || warn "Could not schedule the SMART $t test of $disk"
     done
   done
-  ok "SMART: discos de los pools vigilados (sin despertar a los dormidos), prueba corta semanal y larga mensual"
+  ok "SMART: pool and array disks monitored (sleeping disks are not woken), short test weekly and long test monthly"
 }
 
 # @description Monthly scrub per pool with an e-mail on errors (skipped if a job already covers it).
@@ -54,13 +69,13 @@ setup_scrubs() {
   for pool in $(cfg_json '.pools' | jq -r '.name'); do
     pool_exists "$pool" || continue
     if jq -e --arg p "$pool" '.[] | select(.pool == $p or .pool == "*")' <<< "$jobs" >/dev/null; then
-      ok "Scrub de $pool ya programado"; continue
+      ok "Scrub of $pool already scheduled"; continue
     fi
     omv_rpc Zfs setScrubJob "$(jq -nc --arg u "$OMVE_NEW_UUID" --arg p "$pool" --arg c "$OMVE_TAG scrub $pool" \
       '{uuid: $u, enable: true, pool: $p, execution: "monthly", minute: ["0"], hour: ["2"], dayofmonth: ["1"],
         month: ["*"], dayofweek: ["*"], everynminute: false, everynhour: false, everyndayofmonth: false,
         sendemail: true, emailonerror: true, comment: $c}')" >/dev/null
-    ok "Scrub mensual de $pool programado (correo si hay errores)"
+    ok "Monthly scrub of $pool scheduled (e-mail on errors)"
   done
 }
 
@@ -88,10 +103,10 @@ setup_snapshots() {
           everynminute: false, everynhour: false, everyndayofmonth: false, sendemail: false, emailonerror: true,
           comment: $c}')" >/dev/null
       n=$((n + 1))
-      ok "Snapshots $unit de $path (se guardan $keep$([[ $rec == true ]] && echo ', con sus hijos a la vez'))"
+      ok "Snapshots $unit of $path (keep $keep$([[ $rec == true ]] && echo ', with its children at once'))"
     done
   done < <(cfg_json '.datasets')
-  ok "Tareas de snapshots del perfil: $n"
+  ok "Snapshot tasks in the profile: $n"
 }
 
 # @description Spin-down minutes for a pool: its `spindown_minutes`, else `disks.spindown_minutes`.
@@ -138,39 +153,50 @@ set_disk_power() {
     '{uuid: $u, devicefile: $d, apm: 127, aam: 0, spindowntime: $c, writecache: true}')" >/dev/null
 }
 
-# @description Disk standby for the hard disks of every pool (SSDs are skipped): the disk's own
+# @description Standby for one hard disk (SSDs are skipped): APM through OMV, else an hd-idle
+#   option. Updates setup_spindown's changed, apm and opts.
+# @arg $1 int Minutes.
+# @arg $2 string /dev/disk/by-id/... path.
+spindown_disk() {
+  local mins=$1 disk=$2 dev
+  dev=$(dev_of "$disk")
+  [[ "$(cat "/sys/block/$(basename "$dev")/queue/rotational" 2>/dev/null)" == 1 ]] || return 0
+  if has_apm "$dev"; then
+    set_disk_power "$dev" "$(standby_code "$mins")" && changed=1
+    apm+=("$(basename "$disk") ($mins min)")
+  else
+    opts+=" -a $disk -i $((mins * 60))"
+  fi
+}
+
+# @description Disk standby for the hard disks of every pool and of array (SSDs are skipped): the disk's own
 #   timer through OMV when it has APM, hd-idle for the disks without it (e.g. WD Red SMR).
 #   Minutes per pool: `spindown_minutes` (0 = never), default `disks.spindown_minutes`.
 setup_spindown() {
-  local pool name mins disk dev changed=0 apm=() opts="-i 0" want
+  local pool name mins disk changed=0 apm=() opts="-i 0" want
   while IFS= read -r pool; do
     name=$(jq -r '.name' <<< "$pool"); mins=$(pool_spindown "$pool")
-    [[ "$mins" =~ ^[0-9]+$ ]] || die "spindown_minutes del pool $name no es un número: $mins"
+    [[ "$mins" =~ ^[0-9]+$ ]] || die "spindown_minutes of pool $name is not a number: $mins"
     (( mins > 0 )) || continue
-    for disk in $(pool_disks "$name"); do
-      dev=$(dev_of "$disk")
-      [[ "$(cat "/sys/block/$(basename "$dev")/queue/rotational" 2>/dev/null)" == 1 ]] || continue
-      if has_apm "$dev"; then
-        set_disk_power "$dev" "$(standby_code "$mins")" && changed=1
-        apm+=("$(basename "$disk") ($mins min)")
-      else
-        opts+=" -a $disk -i $((mins * 60))"
-      fi
-    done
+    for disk in $(pool_disks "$name"); do spindown_disk "$mins" "$disk"; done
   done < <(cfg_json '.pools')
+  mins=$(cfg '.disks.spindown_minutes' 20)
+  if (( mins > 0 )); then
+    for disk in $(array_disk_paths); do [[ -e "$disk" ]] && spindown_disk "$mins" "$disk"; done
+  fi
 
   if (( changed )); then
     omv_apply
     run systemctl start smartctl-hdparm.service
   fi
-  (( ${#apm[@]} )) && ok "Discos con APM: se paran solos (ajuste de OMV): ${apm[*]}"
+  (( ${#apm[@]} )) && ok "Disks with APM: they spin down by themselves (OMV setting): ${apm[*]}"
 
   if [[ "$opts" == "-i 0" ]]; then
     if grep -q "Managed by OMVE" /etc/default/hd-idle 2>/dev/null; then
       printf '%s\n' "# Managed by OMVE: no disk needs hd-idle." "START_HD_IDLE=false" > /etc/default/hd-idle
       run systemctl disable --now hd-idle
     fi
-    (( ${#apm[@]} )) || ok "Parada de discos: ningún disco duro que parar"
+    (( ${#apm[@]} )) || ok "Disk standby: no hard disk to spin down"
     return 0
   fi
   want=$(printf '%s\n' "# Managed by OMVE: hard disks without APM (pools with spindown)." "START_HD_IDLE=true" "HD_IDLE_OPTS=\"$opts\"")
@@ -179,15 +205,15 @@ setup_spindown() {
     run systemctl enable hd-idle
     run systemctl restart hd-idle
   fi
-  ok "hd-idle: los discos sin APM se paran tras su tiempo sin uso"
+  ok "hd-idle: disks without APM spin down after their idle time"
 }
 
 # @description Weekly image of the system disk with the backup plugin on the `use: backup` dataset.
 setup_system_backup() {
   local share uuid cfg want unit=/etc/systemd/system/omve-sysbackup
   share=$(dataset_share_for backup)
-  [[ -n "$share" ]] || { warn "Sin dataset 'use: backup': no se programa la copia del disco de sistema"; return 0; }
-  uuid=$(share_uuid "$share"); [[ -n "$uuid" ]] || die "No existe la carpeta compartida '$share' para las copias"
+  [[ -n "$share" ]] || { warn "No 'use: backup' dataset: the system disk image is not scheduled"; return 0; }
+  uuid=$(share_uuid "$share"); [[ -n "$uuid" ]] || die "Shared folder '$share' for the backups does not exist"
   ensure_packages openmediavault-backup
   cfg=$(omv_rpc Backup get)
   want=$(jq -c --arg s "$uuid" --arg m "$(cfg '.health.system_backup.method' dd)" --argjson k "$(cfg '.health.system_backup.keep' 4)" \
@@ -202,12 +228,12 @@ setup_system_backup() {
     "OnCalendar=Sun *-*-* 05:00" "Persistent=true" "RandomizedDelaySec=15min" "[Install]" "WantedBy=timers.target" > "$unit.timer"
   run systemctl daemon-reload
   run systemctl enable --now omve-sysbackup.timer
-  ok "Imagen del disco de sistema: semanal en '$share', se guardan $(jq -r '.keep' <<< "$want")"
-  info "Para preparar un USB de rescate: web de OMV → Sistema → Backup → Recovery USB."
+  ok "System disk image: weekly in '$share', keep $(jq -r '.keep' <<< "$want")"
+  info "To make a rescue USB: OMV web UI → System → Backup → Recovery USB."
 }
 
 # @description E-mail for alerts from the profile's `mail:` (Gmail by default: only `to` and the
-#   app password are needed). Applied through OMV (Sistema → Notificación) only when something
+#   app password are needed). Applied through OMV (System → Notification) only when something
 #   differs; then a test e-mail is sent and the queue checked. Without `mail.to` it only warns
 #   when OMV's mail is off. The password never reaches the log.
 setup_mail() {
@@ -216,7 +242,7 @@ setup_mail() {
   if [[ -z "$to" ]]; then check_mail; return 0; fi
   load_secrets
   [[ -n "${OMVE_MAIL_PASSWORD:-}" ]] \
-    || die "Falta la contraseña del correo: mail.password en el perfil o OMVE_MAIL_PASSWORD en $OMVE_SECRETS_FILE"
+    || die "The mail password is missing: mail.password in the profile or OMVE_MAIL_PASSWORD in $OMVE_SECRETS_FILE"
   user=$(cfg '.mail.user'); [[ -n "$user" ]] || user=$to
   server=$(cfg '.mail.server' smtp.gmail.com)
   pw=$OMVE_MAIL_PASSWORD
@@ -229,37 +255,37 @@ setup_mail() {
   cur=$(omv_rpc EmailNotification get | jq -cS '{enable, server, port, tls, sender, authenable,
       username, password, primaryemail, secondaryemail}')
   if [[ "$cur" == "$want" ]]; then
-    ok "Correo de avisos ya configurado (a $to)"
+    ok "Alert e-mail already set up (to $to)"
     return 0
   fi
   run_secret omv-rpc -u admin EmailNotification set "$want"
   omv_apply
-  ok "Correo de avisos configurado: $to (servidor $(jq -r '.server' <<< "$want"))"
+  ok "Alert e-mail set up: $to (server $(jq -r '.server' <<< "$want"))"
   out=$(omv-rpc -u admin EmailNotification sendTestEmail '{}' 2>&1) || true
   if grep -q '"error":{' <<< "$out"; then
-    warn "No se pudo enviar el correo de prueba: $(jq -r '.error.message' <<< "$out" 2>/dev/null)"
+    warn "Could not send the test e-mail: $(jq -r '.error.message' <<< "$out" 2>/dev/null)"
     return 0
   fi
   sleep 15
   if [[ "$(postqueue -p 2>/dev/null | tail -n1)" == "Mail queue is empty" ]]; then
-    ok "Correo de prueba enviado a $to: compruébalo en tu bandeja (y en spam)"
+    ok "Test e-mail sent to $to: check your inbox (and spam)"
   else
-    warn "El correo de prueba no ha salido: revisa la dirección y la contraseña de aplicación (cola: sudo mailq)"
+    warn "The test e-mail did not leave: check the address and the app password (queue: sudo mailq)"
   fi
 }
 
 # @description Warn when OMV's e-mail notifications are off (alerts would be dropped silently).
 check_mail() {
   if [[ "$(omv_rpc EmailNotification get | jq -r '.enable')" == "true" ]]; then
-    ok "Correo de OMV configurado: llegarán los avisos graves y los de SMART, scrubs y copias"
+    ok "OMV mail set up: serious alerts and those of SMART, scrubs and backups will arrive"
   else
-    warn "El correo de OMV está desactivado: los avisos se perderán. Pon mail: en el perfil o actívalo en Sistema → Notificación."
+    warn "OMV mail is off: alerts will be lost. Set mail: in the profile or turn it on in System → Notification."
   fi
 }
 
 # @description Block 6 entry point.
 setup_health() {
-  title "Bloque 6: salud y copias"
+  title "Block 6: health and system image"
   setup_smart
   setup_scrubs
   setup_snapshots

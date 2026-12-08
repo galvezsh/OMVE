@@ -24,9 +24,9 @@ id_in_ranges() {
 check_user_slot() {
   local name=$1 uid=$2 cur owner
   cur=$(id -u "$name" 2>/dev/null || true)
-  [[ -z "$cur" || "$cur" == "$uid" ]] || die "La cuenta $name ya existe con UID $cur (se esperaba $uid)"
+  [[ -z "$cur" || "$cur" == "$uid" ]] || die "Account $name already exists with UID $cur (expected $uid)"
   owner=$(getent passwd "$uid" | cut -d: -f1 || true)
-  [[ -z "$owner" || "$owner" == "$name" ]] || die "El UID $uid ya lo usa la cuenta $owner (se esperaba $name)"
+  [[ -z "$owner" || "$owner" == "$name" ]] || die "UID $uid is already used by account $owner (expected $name)"
 }
 
 # @description Stop unless the group does not exist or already has the expected GID.
@@ -35,19 +35,19 @@ check_user_slot() {
 check_group_slot() {
   local name=$1 gid=$2 cur owner
   cur=$(getent group "$name" | cut -d: -f3 || true)
-  [[ -z "$cur" || "$cur" == "$gid" ]] || die "El grupo $name ya existe con GID $cur (se esperaba $gid)"
+  [[ -z "$cur" || "$cur" == "$gid" ]] || die "Group $name already exists with GID $cur (expected $gid)"
   owner=$(getent group "$gid" | cut -d: -f1 || true)
-  [[ -z "$owner" || "$owner" == "$name" ]] || die "El GID $gid ya lo usa el grupo $owner (se esperaba $name)"
+  [[ -z "$owner" || "$owner" == "$name" ]] || die "GID $gid is already used by group $owner (expected $name)"
 }
 
 # @description Validate every configured id before changing anything (AC0).
 validate_identity_config() {
   local s name uid
-  id_in_ranges "$OMVE_MEDIA_GID" || die "El GID de $OMVE_MEDIA_GROUP ($OMVE_MEDIA_GID) está fuera de los rangos"
+  id_in_ranges "$OMVE_MEDIA_GID" || die "The GID of $OMVE_MEDIA_GROUP ($OMVE_MEDIA_GID) is outside the ranges"
   for s in $OMVE_SERVICES; do
     IFS=: read -r name uid _ <<< "$s"
-    [[ "$uid" =~ ^[0-9]+$ ]] || die "UID no válido para $name: '$uid'"
-    id_in_ranges "$uid" || die "El UID $uid de $name está fuera de los rangos ($OMVE_ID_RANGES)"
+    [[ "$uid" =~ ^[0-9]+$ ]] || die "Invalid UID for $name: '$uid'"
+    id_in_ranges "$uid" || die "UID $uid of $name is outside the ranges ($OMVE_ID_RANGES)"
     check_user_slot "$name" "$uid"
     check_group_slot "$name" "$uid"
   done
@@ -59,12 +59,12 @@ validate_identity_config() {
 # @description Shared media group, created through OMV so shares can use it later.
 ensure_media_group() {
   if getent group "$OMVE_MEDIA_GROUP" >/dev/null; then
-    ok "Grupo $OMVE_MEDIA_GROUP ($OMVE_MEDIA_GID) ya existe"
+    ok "Group $OMVE_MEDIA_GROUP ($OMVE_MEDIA_GID) already exists"
     return 0
   fi
   run omv-rpc -u admin UserMgmt setGroup "$(jq -nc --arg n "$OMVE_MEDIA_GROUP" --argjson g "$OMVE_MEDIA_GID" \
-    '{name: $n, gid: $g, comment: "OMVE: biblioteca multimedia y descargas", members: []}')"
-  ok "Grupo $OMVE_MEDIA_GROUP ($OMVE_MEDIA_GID) creado"
+    '{name: $n, gid: $g, comment: "OMVE: media library and downloads", members: []}')"
+  ok "Group $OMVE_MEDIA_GROUP ($OMVE_MEDIA_GID) created"
 }
 
 # @description Locked service accounts outside OMV: no shell, no home, no password, no Samba (AC12, AC13).
@@ -81,7 +81,7 @@ ensure_service_accounts() {
     for g in ${extra//,/ }; do
       grep -qx "$g" <<< "$(id -nG "$name" | tr ' ' '\n')" || run usermod -aG "$g" "$name"
     done
-    ok "Servicio $name ($uid)${extra:+ + $extra}: sin shell, sin contraseña"
+    ok "Service $name ($uid)${extra:+ + $extra}: no shell, no password"
   done
 }
 
@@ -89,14 +89,15 @@ ensure_service_accounts() {
 load_secrets() {
   [[ -f "$OMVE_SECRETS_FILE" ]] || return 0
   [[ "$(stat -c '%U %a' "$OMVE_SECRETS_FILE")" == "root 600" ]] \
-    || die "$OMVE_SECRETS_FILE debe ser de root con permisos 600"
+    || die "$OMVE_SECRETS_FILE must belong to root with mode 600"
   # Values from the profile win: only fill what is still empty.
-  local a="${OMVE_ADMIN_PASSWORD:-}" s="${OMVE_SMB_PASSWORD:-}" m="${OMVE_MAIL_PASSWORD:-}"
+  local a="${OMVE_ADMIN_PASSWORD:-}" s="${OMVE_SMB_PASSWORD:-}" m="${OMVE_MAIL_PASSWORD:-}" b="${OMVE_BACKUP_PASSPHRASE:-}"
   # shellcheck disable=SC1090
   . "$OMVE_SECRETS_FILE"
   [[ -n "$a" ]] && OMVE_ADMIN_PASSWORD="$a"
   [[ -n "$s" ]] && OMVE_SMB_PASSWORD="$s"
   [[ -n "$m" ]] && OMVE_MAIL_PASSWORD="$m"
+  [[ -n "$b" ]] && OMVE_BACKUP_PASSPHRASE="$b"
   return 0
 }
 
@@ -109,12 +110,12 @@ get_password() {
   local var=$1 label=$2 p1 p2
   if [[ -n "${!var:-}" ]]; then p1=${!var}
   else
-    have_tty || die "Falta la contraseña de $label: escríbela en $OMVE_SECRETS_FILE ($var=...) o ejecuta OMVE en una terminal"
-    read -r -s -p "  Contraseña para $label: " p1 < /dev/tty; echo >&2
-    read -r -s -p "  Repítela: " p2 < /dev/tty; echo >&2
-    [[ "$p1" == "$p2" ]] || die "Las contraseñas no coinciden"
+    have_tty || die "The password of $label is missing: write it in $OMVE_SECRETS_FILE ($var=...) or run OMVE in a terminal"
+    read -r -s -p "  Password for $label: " p1 < /dev/tty; echo >&2
+    read -r -s -p "  Repeat it: " p2 < /dev/tty; echo >&2
+    [[ "$p1" == "$p2" ]] || die "The passwords do not match"
   fi
-  (( ${#p1} >= 10 )) || die "La contraseña de $label debe tener al menos 10 caracteres"
+  (( ${#p1} >= 10 )) || die "The password of $label must have at least 10 characters"
   printf '%s' "$p1"
 }
 
@@ -144,7 +145,7 @@ ensure_omv_user() {
 ensure_admin() {
   local u=$OMVE_ADMIN_USER
   ensure_omv_user "$u" "$OMVE_ADMIN_UID" /bin/bash \
-    "users sudo _ssh openmediavault-admin $OMVE_MEDIA_GROUP" "OMVE administrador" OMVE_ADMIN_PASSWORD
+    "users sudo _ssh openmediavault-admin $OMVE_MEDIA_GROUP" "OMVE administrator" OMVE_ADMIN_PASSWORD
   if [[ ! -d "/home/$u" ]]; then
     run install -d -m 0700 -o "$u" -g users "/home/$u"
     run cp -rT /etc/skel "/home/$u"
@@ -155,28 +156,28 @@ ensure_admin() {
   smb=$(pdbedit -L -w 2>/dev/null | grep "^$u:" || true)
   if [[ -n "$smb" ]] && ! grep -q '\[[^]]*D' <<< "$smb"; then run smbpasswd -d "$u"; fi
   if grep -rqsE '^[^#]*NOPASSWD' /etc/sudoers /etc/sudoers.d/; then
-    die "Hay reglas NOPASSWD en sudoers: OMVE exige que sudo pida contraseña"
+    die "There are NOPASSWD rules in sudoers: OMVE requires sudo to ask for a password"
   fi
-  ok "Administrador $u ($OMVE_ADMIN_UID): sudo con contraseña, web de OMV, $OMVE_MEDIA_GROUP; sin docker ni libvirt"
+  ok "Administrator $u ($OMVE_ADMIN_UID): sudo with password, OMV web UI, $OMVE_MEDIA_GROUP; no docker or libvirt"
   local bad
   bad=$(id -nG "$u" | tr ' ' '\n' | grep -xE 'docker|libvirt|kvm' || true)
-  [[ -z "$bad" ]] || die "$u está en grupos no permitidos: $bad"
+  [[ -z "$bad" ]] || die "$u is in groups that are not allowed: $bad"
 }
 
 # @description Samba-only account (AC11).
 ensure_smb_user() {
   ensure_omv_user "$OMVE_SMB_USER" "$OMVE_SMB_UID" /usr/sbin/nologin \
-    "users $OMVE_MEDIA_GROUP" "OMVE solo Samba" OMVE_SMB_PASSWORD
-  ok "Cuenta de Samba $OMVE_SMB_USER ($OMVE_SMB_UID): sin shell, sin SSH, solo $OMVE_MEDIA_GROUP"
+    "users $OMVE_MEDIA_GROUP" "OMVE Samba only" OMVE_SMB_PASSWORD
+  ok "Samba account $OMVE_SMB_USER ($OMVE_SMB_UID): no shell, no SSH, only $OMVE_MEDIA_GROUP"
 }
 
 # @description Lock the default web user's password without deleting the account (AC4).
 lock_web_admin() {
   if [[ "$(passwd -S admin | awk '{print $2}')" == "L" ]]; then
-    ok "Usuario web 'admin' ya bloqueado"
+    ok "Web user 'admin' already locked"
   else
     run usermod -L admin
-    ok "Usuario web 'admin' bloqueado (la web se administra con $OMVE_ADMIN_USER)"
+    ok "Web user 'admin' locked (the web UI is run with $OMVE_ADMIN_USER)"
   fi
 }
 
@@ -192,22 +193,22 @@ OMVE_OMV_PAM_AUTH="/etc/pam.d/openmediavault-common-auth"
 #   OMVE run checks it again.
 setup_web_lockout() {
   local secs=$((OMVE_LOCKOUT_MINUTES * 60)) want
-  [[ -f "$OMVE_OMV_PAM_AUTH" ]] || { warn "No existe $OMVE_OMV_PAM_AUTH: bloqueo de la web sin cambiar"; return 0; }
+  [[ -f "$OMVE_OMV_PAM_AUTH" ]] || { warn "$OMVE_OMV_PAM_AUTH does not exist: web lockout unchanged"; return 0; }
   grep -q 'pam_faillock.so' "$OMVE_OMV_PAM_AUTH" \
-    || { warn "OMV ya no usa pam_faillock en $OMVE_OMV_PAM_AUTH: bloqueo de la web sin cambiar"; return 0; }
+    || { warn "OMV no longer uses pam_faillock in $OMVE_OMV_PAM_AUTH: web lockout unchanged"; return 0; }
   want=$(sed -E "/pam_faillock\.so/ { s/deny=[0-9]+/deny=$OMVE_LOCKOUT_TRIES/; s/unlock_time=[0-9]+/unlock_time=$secs/; s/fail_interval=[0-9]+/fail_interval=$secs/ }" "$OMVE_OMV_PAM_AUTH")
   if [[ "$want" == "$(cat "$OMVE_OMV_PAM_AUTH")" ]]; then
-    ok "Web de OMV: $OMVE_LOCKOUT_TRIES fallos bloquean $OMVE_LOCKOUT_MINUTES min (ya estaba)"
+    ok "OMV web UI: $OMVE_LOCKOUT_TRIES failures lock for $OMVE_LOCKOUT_MINUTES min (already set)"
   else
     printf '%s\n' "$want" > "$OMVE_OMV_PAM_AUTH"
-    ok "Web de OMV: $OMVE_LOCKOUT_TRIES fallos bloquean $OMVE_LOCKOUT_MINUTES min (antes: para siempre)"
+    ok "OMV web UI: $OMVE_LOCKOUT_TRIES failures lock for $OMVE_LOCKOUT_MINUTES min (before: forever)"
   fi
 }
 
 # @description Samba: same lockout through Samba's own account policy (it does not use PAM).
 setup_smb_lockout() {
   local policy value changed=0
-  command -v pdbedit >/dev/null || { warn "Samba no está instalado: sin bloqueo de Samba"; return 0; }
+  command -v pdbedit >/dev/null || { warn "Samba is not installed: no Samba lockout"; return 0; }
   for policy in "bad lockout attempt=$OMVE_LOCKOUT_TRIES" "lockout duration=$OMVE_LOCKOUT_MINUTES" \
                 "reset count minutes=$OMVE_LOCKOUT_MINUTES"; do
     value=$(pdbedit -P "${policy%=*}" 2>/dev/null | sed -n 's/.*value is: *\([0-9-]*\).*/\1/p')
@@ -216,12 +217,12 @@ setup_smb_lockout() {
       changed=1
     fi
   done
-  ok "Samba: $OMVE_LOCKOUT_TRIES fallos bloquean $OMVE_LOCKOUT_MINUTES min$( ((changed)) || echo ' (ya estaba)')"
+  ok "Samba: $OMVE_LOCKOUT_TRIES failures lock for $OMVE_LOCKOUT_MINUTES min$( ((changed)) || echo ' (already set)')"
 }
 
 # @description All identity steps.
 setup_identity() {
-  title "Bloque 2: cuentas"
+  title "Block 2: accounts"
   validate_identity_config
   load_secrets
   ensure_media_group

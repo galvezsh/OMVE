@@ -22,11 +22,11 @@ setup_zfs() {
   title "ZFS"
   ensure_packages openmediavault-zfs
   if pkg_installed zfs-dkms; then
-    die "Se ha instalado zfs-dkms: el plugin no ha usado el ZFS del kernel de Proxmox"
+    die "zfs-dkms was installed: the plugin did not use the Proxmox kernel's ZFS"
   fi
-  pkg_installed omv-zfs-provider-pve && ok "ZFS integrado en el kernel de Proxmox (sin DKMS)"
+  pkg_installed omv-zfs-provider-pve && ok "ZFS built into the Proxmox kernel (no DKMS)"
   run modprobe zfs
-  ok "Módulo ZFS cargado ($(cat /sys/module/zfs/version))"
+  ok "ZFS module loaded ($(cat /sys/module/zfs/version))"
 }
 
 # @description Limit the ARC now and on every boot (AC18).
@@ -42,5 +42,5 @@ setup_arc() {
   if [[ "$current" != "$bytes" ]]; then
     echo "$bytes" > /sys/module/zfs/parameters/zfs_arc_max
   fi
-  ok "Caché ARC de ZFS limitada a $(( bytes / 1073741824 )) GiB"
+  ok "ZFS ARC cache limited to $(( bytes / 1073741824 )) GiB"
 }

@@ -12,14 +12,15 @@ OMVE_BANNER_LOGO="/usr/local/lib/omve/logo.txt"
 #   memory: RAM (total - available), ZRAM (stored / size - compressed size in RAM and ratio),
 #   Swap (disk partitions or files, only if any).
 #   disks:  Root (system disk + filesystem), then every ZFS pool with its health (green only
-#   when ONLINE). Pools come from `zpool list`: df and fastfetch's disk module only
+#   when ONLINE), then the array tier if any (OK / WARNING / ERROR, /etc/omve/array.json). Pools come from `zpool list`: df and fastfetch's disk module only
 #   count a pool's root dataset, not its child datasets.
 banner_info_script() {
   cat <<'EOS'
 #!/bin/sh
 # Managed by OMVE: memory and disk lines for the login banner (fastfetch command modules).
 #   Names are padded to at least 7 chars so Memoria and Discos line up.
-#   Rows on stdin of fmt: name<TAB>used<TAB>total<TAB>kind<TAB>extra (kind: plain|health|none).
+#   Rows on stdin of fmt: name<TAB>used<TAB>total<TAB>kind<TAB>extra (kind: plain|health|none;
+#   health is green for ONLINE/OK, yellow for WARNING, red for anything else).
 fmt() {
   # Continuation lines: move past the logo column (left 2 + logo 26 + right 3 = 31, fixed by
   # OMVE's logo and fastfetch config) and the key column (9 chars + 2-space separator = 11).
@@ -36,7 +37,7 @@ fmt() {
       c = (p < 50) ? "32" : (p < 80) ? "93" : "91"
       printf "%s%-*s  %s / %s (\033[%sm%d%%\033[0m)", (i > 1 ? "\n" pad : ""), w, n[i], h(a[i]), h(s[i]), c, p
       if (k[i] == "plain") printf " - %s", x[i]
-      else if (k[i] == "health") printf " - \033[%sm%s\033[0m", (x[i] == "ONLINE" ? "32" : "91"), x[i]
+      else if (k[i] == "health") printf " - \033[%sm%s\033[0m", (x[i] == "ONLINE" || x[i] == "OK") ? "32" : (x[i] == "WARNING") ? "93" : "91", x[i]
     }
   }'
 }
@@ -66,17 +67,50 @@ memory() {
   done
 }
 
-# @description Rows for "Discos": the system disk (Root) and every ZFS pool.
+# @description Row for the array tier from /etc/omve/array.json: space of its mountpoint (statfs,
+#   never wakes the disks) and a state word (MergerFS has none of its own, like ZFS's ONLINE):
+#   ERROR when a disk is missing or not mounted (0 / 0 when the mountpoint is not), the last
+#   parity sync failed or is older than 7 days; WARNING when it was held back or is older than
+#   2 days (or never ran, 2 days after the array was made); else OK. Same limits as SpyTower.
+#   Parity from /var/lib/omve/parity-state.json (omve-nightly). Nothing without an array.
+array_row() {
+  f=/etc/omve/array.json
+  [ -r "$f" ] && command -v jq >/dev/null 2>&1 || return 0
+  name=$(jq -r '.name // empty' "$f"); mp=$(jq -r '.mountpoint // empty' "$f")
+  [ -n "$name" ] && [ -n "$mp" ] || return 0
+  if ! mountpoint -q "$mp"; then printf '%s\t0\t0\thealth\tERROR\n' "$name"; return 0; fi
+  state=OK
+  for d in $(jq -r '.disks[] | "\(.id)|\(.dir)"' "$f"); do
+    id=${d%%|*}; dir=${d#*|}
+    { [ -n "$id" ] && [ -e "/dev/disk/by-id/$id" ] && [ -n "$dir" ] && mountpoint -q "$dir"; } || state=ERROR
+  done
+  if [ "$state" = OK ]; then
+    p=/var/lib/omve/parity-state.json; now=$(date +%s)
+    res=$(jq -r '.result // ""' "$p" 2>/dev/null); last=$(jq -r '.last_sync // 0' "$p" 2>/dev/null)
+    [ "$last" -gt 0 ] 2>/dev/null || last=0
+    if [ "$res" = failed ]; then state=ERROR
+    elif [ "$last" -gt 0 ] && [ $((now - last)) -gt 604800 ]; then state=ERROR
+    elif [ "$res" = held ] || { [ "$last" -gt 0 ] && [ $((now - last)) -gt 172800 ]; }; then state=WARNING
+    elif [ "$last" -eq 0 ] && [ $((now - $(stat -c %Y "$f"))) -gt 172800 ]; then state=WARNING
+    fi
+  fi
+  df -B1 --output=used,size "$mp" | awk -v n="$name" -v s="$state" 'NR == 2 {printf "%s\t%s\t%s\thealth\t%s\n", n, $1, $2, s}'
+}
+
+# @description Rows for "Discos": the system disk (Root), every ZFS pool and the array tier.
 disks() {
   df -B1 --output=used,size,fstype / | awk 'NR == 2 {printf "Root\t%s\t%s\tplain\t%s\n", $1, $2, $3}'
   zpool list -Hp -o name,alloc,size,health 2>/dev/null | awk '{printf "%s\t%s\t%s\thealth\t%s\n", $1, $2, $3, $4}'
+  array_row
 }
 
-# @description OMV version with its release name, e.g. "8.7.1-1 (Synchrony)".
+# @description OMV version with its release name and the OMVE version that last configured the
+#   server, on one line: "8.7.1-1 (Synchrony) - OMVE 0.18.0".
 omv_version() {
   v=$(dpkg-query -W -f='${Version}' openmediavault 2>/dev/null)
   n=$(sed -n 's:.*<versionname>\(.*\)</versionname>.*:\1:p' /usr/share/openmediavault/productinfo.xml 2>/dev/null)
-  printf '%s%s\n' "$v" "${n:+ ($n)}"
+  o=$(cat /etc/omve/version 2>/dev/null)
+  printf '%s%s%s\n' "$v" "${n:+ ($n)}" "${o:+ - OMVE $o}"
 }
 
 case "$1" in
@@ -184,7 +218,7 @@ banner_labels() {
 }
 
 # @description fastfetch layout (system-wide config) with @TOKENS@ for the words of the chosen
-#   language. Memory, disks and OMV version via banner-info: the zpool module of Debian's
+#   language. Memory, disks and the OMV + OMVE versions via banner-info: the zpool module of Debian's
 #   fastfetch 2.40 cannot load ZFS 2.4's libzfs.so.7. Uptime uses d/h/min, the same in every language.
 fastfetch_template() {
   cat <<'EOF'
@@ -237,7 +271,7 @@ fastfetch_config() {
 
 # @description Install the config and the login hook (AC15).
 setup_banner() {
-  title "Bloque 2: resumen al entrar"
+  title "Block 2: login summary"
   pkg_installed fastfetch || ensure_packages fastfetch
   mkdir -p "$(dirname "$OMVE_FASTFETCH_CONF")" "$(dirname "$OMVE_BANNER_INFO")"
   banner_info_script > "$OMVE_BANNER_INFO"
@@ -258,5 +292,5 @@ if [ -n "\${SSH_TTY:-}" ] && [ "\$(id -un)" = "$OMVE_ADMIN_USER" ] && command -v
 fi
 EOF
   chmod 0644 "$OMVE_BANNER_HOOK" "$OMVE_FASTFETCH_CONF" "$OMVE_BANNER_LOGO"
-  ok "fastfetch (Hardware / Software, idioma $lang) al entrar por SSH como $OMVE_ADMIN_USER"
+  ok "fastfetch (Hardware / Software, language $lang) on SSH login as $OMVE_ADMIN_USER"
 }

@@ -23,51 +23,51 @@ debian_kernel_packages() {
 
 # @description Stage 1: update the system and install the Proxmox kernel (AC9, AC10).
 stage1_kernel() {
-  title "Fase 1: kernel de Proxmox"
-  info "Actualizando el sistema (omv-upgrade)..."
+  title "Stage 1: Proxmox kernel"
+  info "Updating the system (omv-upgrade)..."
   run omv-upgrade
-  ok "Sistema actualizado"
+  ok "System updated"
   install_omvextras
   omv_apply
   ensure_packages openmediavault-kernel
 
   if running_pve_kernel; then
-    ok "Ya se está usando un kernel de Proxmox ($(uname -r))"
+    ok "A Proxmox kernel is already in use ($(uname -r))"
     return 0
   fi
   if pve_kernel_installed; then
-    ok "Kernel de Proxmox ya instalado (falta arrancar con él)"
+    ok "Proxmox kernel already installed (boot into it next)"
     return 0
   fi
   local ver="${OMVE_PVE_KERNEL:-$(pve_default_version)}"
-  [[ "$ver" =~ ^[6-9]\.[0-9]{1,2}$ ]] || die "Versión de kernel de Proxmox no válida: '$ver'"
-  info "Instalando el kernel de Proxmox $ver con omv-installproxmox..."
+  [[ "$ver" =~ ^[6-9]\.[0-9]{1,2}$ ]] || die "Invalid Proxmox kernel version: '$ver'"
+  info "Installing the Proxmox kernel $ver with omv-installproxmox..."
   run omv-installproxmox "$ver"
-  pve_kernel_installed || die "omv-installproxmox terminó pero no hay kernel de Proxmox instalado"
-  ok "Kernel de Proxmox $ver instalado y puesto por defecto en el arranque"
+  pve_kernel_installed || die "omv-installproxmox ended but no Proxmox kernel is installed"
+  ok "Proxmox kernel $ver installed and set as the boot default"
 }
 
 # @description Stage 2: refuse to go on unless booted on Proxmox, then remove Debian kernels (AC13, AC14).
 stage2_kernel() {
-  title "Fase 2: kernels"
-  running_pve_kernel || die "El kernel en uso ($(uname -r)) no es de Proxmox. No se quita ningún kernel.
-       Reinicia y elige el kernel de Proxmox en el arranque."
-  ok "Arrancado con el kernel de Proxmox $(uname -r)"
+  title "Stage 2: kernels"
+  running_pve_kernel || die "The running kernel ($(uname -r)) is not a Proxmox one. No kernel is removed.
+       Reboot and pick the Proxmox kernel at boot."
+  ok "Booted with the Proxmox kernel $(uname -r)"
   # omv-installproxmox adds the Proxmox repo after stage 1's upgrade: its packages (grub, shim,
   # lvm, smartmontools...) are pending now. Upgrade once, so the server starts up to date.
   if [[ "$(state_get STAGE2_DONE)" != "1" ]]; then
-    info "Actualizando con el repositorio de Proxmox ya activo (omv-upgrade)..."
+    info "Updating with the Proxmox repository now active (omv-upgrade)..."
     run omv-upgrade
-    ok "Sistema al día"
+    ok "System up to date"
   fi
   local pkgs
   pkgs=$(debian_kernel_packages)
   if [[ -z "$pkgs" ]]; then
-    ok "No quedan kernels de Debian"
+    ok "No Debian kernels left"
   else
-    info "Quitando kernels de Debian: $(echo "$pkgs" | tr '\n' ' ')"
+    info "Removing Debian kernels: $(echo "$pkgs" | tr '\n' ' ')"
     run omv-removekernels
-    [[ -z "$(debian_kernel_packages)" ]] || die "Siguen instalados kernels de Debian"
-    ok "Kernels de Debian quitados"
+    [[ -z "$(debian_kernel_packages)" ]] || die "Debian kernels are still installed"
+    ok "Debian kernels removed"
   fi
 }

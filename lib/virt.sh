@@ -13,10 +13,10 @@ OMVE_VM_POOL="omve-vms"
 ensure_vm_pool() {
   local mp=$1
   if virsh -c qemu:///system pool-info "$OMVE_VM_POOL" >/dev/null 2>&1; then
-    ok "Almacén de VMs '$OMVE_VM_POOL' presente ($mp)"
+    ok "VM storage pool '$OMVE_VM_POOL' present ($mp)"
   else
     run virsh -c qemu:///system pool-define-as "$OMVE_VM_POOL" dir --target "$mp"
-    ok "Almacén de VMs '$OMVE_VM_POOL' creado en $mp"
+    ok "VM storage pool '$OMVE_VM_POOL' created in $mp"
   fi
   [[ "$(virsh -c qemu:///system pool-info "$OMVE_VM_POOL" | awk '/^State:/ {print $2}')" == "running" ]] \
     || run virsh -c qemu:///system pool-start "$OMVE_VM_POOL"
@@ -42,12 +42,12 @@ setup_guest_shutdown() {
       changed=1
     fi
   done
-  ok "Al apagar el servidor, cada VM tiene $timeout s para apagarse$( ((changed)) || echo ' (ya estaba)')"
+  ok "At server power-off, each VM has $timeout s to shut down$( ((changed)) || echo ' (already set)')"
 }
 
 # @description Block 5 entry point.
 setup_virtualization() {
-  title "Bloque 5: virtualización"
+  title "Block 5: virtualization"
   ensure_packages openmediavault-kvm
   run systemctl enable --now libvirtd.service
   setup_guest_shutdown
@@ -56,7 +56,7 @@ setup_virtualization() {
   if [[ -n "$mp" ]]; then
     ensure_vm_pool "$mp"
   else
-    warn "El perfil no tiene un dataset 'use: vms': los discos de las VMs irían al disco de sistema si no eliges otro almacén"
+    warn "The profile has no 'use: vms' dataset: VM disks would go to the system disk unless you pick another storage pool"
   fi
   omv_apply
 }

@@ -23,19 +23,19 @@ setup_writecache() {
     # shellcheck disable=SC2034  # read by omve after Block 1
     OMVE_REBOOT_ADVISED=1
   fi
-  ok "writecache activo (logs y cachés en RAM; volcado al apagar$( (( OMVE_WRITECACHE_FLUSH_DAILY )) && echo " y cada día"))"
+  ok "writecache on (logs and caches in RAM; flushed at power-off$( (( OMVE_WRITECACHE_FLUSH_DAILY )) && echo " and daily"))"
 }
 
 # @description Mount the root filesystem with noatime (AC21).
 setup_noatime() {
   if grep -qw noatime <<< "$(awk '$2 == "/" && $1 !~ /^#/ {print $4}' /etc/fstab)"; then
-    ok "Sistema montado con noatime"
+    ok "System mounted with noatime"
     return 0
   fi
   sed -i -E '/^[^#]/ s|^([^[:space:]]+[[:space:]]+/[[:space:]]+[^[:space:]]+[[:space:]]+)([^[:space:]]+)|\1noatime,\2|' /etc/fstab
   run systemctl daemon-reload
   run mount -o remount,noatime /
-  ok "Sistema montado con noatime (fstab actualizado)"
+  ok "System mounted with noatime (fstab updated)"
 }
 
 # @description Cap the journal size so it never fills the RAM overlay (AC22).
@@ -47,13 +47,13 @@ setup_journald() {
     printf '%s\n' "$want" > "$OMVE_JOURNALD_CONF"
     run systemctl restart systemd-journald
   fi
-  ok "Diario del sistema limitado a $OMVE_JOURNAL_MAX"
+  ok "System journal limited to $OMVE_JOURNAL_MAX"
 }
 
 # @description Keep the removable EFI boot path so a copy of the disk boots anywhere (AC23).
 setup_efi_removable() {
   if [[ ! -d /sys/firmware/efi ]]; then
-    warn "Arranque BIOS/legacy: no aplica la ruta EFI extraíble"
+    warn "BIOS/legacy boot: the removable EFI path does not apply"
     return 0
   fi
   if ! grep -q 'force_efi_extra_removable: true' <<< "$(debconf-show grub-efi-amd64 2>/dev/null || true)"; then
@@ -61,17 +61,17 @@ setup_efi_removable() {
     run dpkg-reconfigure -f noninteractive grub-efi-amd64
   fi
   if [[ -f /boot/efi/EFI/BOOT/BOOTX64.EFI ]]; then
-    ok "Ruta de arranque EFI extraíble presente (EFI/BOOT/BOOTX64.EFI)"
+    ok "Removable EFI boot path present (EFI/BOOT/BOOTX64.EFI)"
   else
-    die "Falta /boot/efi/EFI/BOOT/BOOTX64.EFI tras reconfigurar GRUB"
+    die "/boot/efi/EFI/BOOT/BOOTX64.EFI is missing after reconfiguring GRUB"
   fi
 }
 
 # @description Apply every care step for the system disk, or explain why not.
 system_disk_care() {
-  title "Cuidados para el disco de sistema"
+  title "System disk care"
   if ! care_enabled; then
-    ok "system.care: false: el disco de sistema se deja como lo instaló OMV"
+    ok "system.care: false: the system disk is left as OMV installed it"
     return 0
   fi
   setup_writecache

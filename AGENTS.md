@@ -8,18 +8,22 @@ Core library + thin command line, plain Bash (no extra dependencies on the serve
 
 ```
 omve                 entry point: parses flags, runs preflight, dispatches stages
-profiles/defaults.yaml  every option with its generic default (committed)
-profiles/example.yaml   documented example profile; real profiles live OUTSIDE the repo
-lib/config.sh        loads profiles/defaults.yaml + --profile FILE.yaml (python3-yaml + jq),
+profiles/profile.yaml   the profile template: EVERY key with its generic value and a comment;
+                     real profiles (copies of it) live OUTSIDE the repo
+lib/config.sh        reads --profile FILE.yaml alone (python3-yaml + jq; no defaults, no merge),
                      cfg/cfg_json readers, exports OMVE_* vars for blocks 1-3
-lib/profile_check.py validates the merged config (JSON on stdin) before any change: every
+lib/profile_check.py validates the profile: SCHEMA (missing/unknown/removed keys), then values (JSON on stdin) before any change: every
                      name/path/number that reaches a root command is checked here
 lib/common.sh        logging, prompts, state file, run/try helpers
 lib/<area>.sh        one file per area: preflight, kernel, zfs, packages (omv-extras), memory,
-                     sysdisk (system disk care), identity, ssh, banner, storage (B3), docker (B4),
-                     virt (B5), health (B6), dashboard (B7), mirror (B8)
-sbin/omve-mirror     standalone script installed on the server by B8 (/usr/local/sbin): syncs the
-                     system disk mirror (timer), result in /var/lib/omve/mirror.json
+                     sysdisk (system disk care), identity, ssh, banner, storage (B3: ZFS),
+                     array (B3: hard disks as XFS + MergerFS + SnapRAID via OMV plugins), docker (B4),
+                     virt (B5), health (B6), dashboard (B7), backup (B9);
+                     B8 (system disk mirror) was removed on 2026-12-08
+sbin/omve-nightly    installed by B9 (/usr/local/sbin, omve-nightly.timer): DB dumps, ZFS snapshot,
+                     Borg backup, prune, array parity sync/scrub; result /var/lib/omve/nightly.json
+lib/backup.sh        Block 9: backup repository (Borg, on the use: backup folder), OMV registration,
+                     /etc/omve/nightly.json and the timer (`omve backup [--now]`)
 specs/block-N-*/     spec.md, plan.md, tasks.md per block (user calls them "bloques")
 stacks/<svc>/        hardened compose.yaml + .env.example per service (see stacks/README.md)
 plugin/openmediavault-omve/  own OMV plugin (dashboard): DEBIAN/ + files at their install paths
@@ -30,6 +34,8 @@ tests/test-smart.sh          checks omve-smart's parser against sample smartctl 
 tests/test-lang.py           checks SpyTower's language files (www/lang/*.json) and the keys the code uses
 tests/test-events.py         checks omve-events (plugin usr/sbin, Python 3 stdlib: SpyTower "Eventos"
                              collector) on sample journal lines (tests/events/), diffs and storage
+tests/test-profile.py        checks lib/profile_check.py on profiles/profile.yaml (missing/unknown/wrong keys)
+                             and that every cfg key the code reads is in the template
 ```
 
 - State lives on the server in `/var/lib/omve/state` (stage done, reboot pending).
@@ -40,13 +46,14 @@ tests/test-events.py         checks omve-events (plugin usr/sbin, Python 3 stdli
 
 ## Configuration
 - `omve install --profile FILE` reads the profile (any .yaml name; a folder means
-  <folder>/perfil.yaml) and merges it over profiles/defaults.yaml (maps merged, lists replaced).
+  <folder>/perfil.yaml or profile.yaml) alone: it must carry every key of the template.
   The profile path is remembered in the state file (PROFILE) for later stages.
 - Passwords may live in the profile (admin.password, smb.password): the file must be 0600/0400
   or OMVE stops. SSH keys: admin.ssh_keys and DIR/keys/*.pub.
 - The profile, its folder and keys/ must not be group/other-writable (root runs what they
-  say). A new profile key needs: a default in profiles/defaults.yaml, a check in
-  lib/profile_check.py and a line in profiles/example.yaml.
+  say). A new profile key needs: the key with its value and a comment in profiles/profile.yaml,
+  the key in SCHEMA and a value check in lib/profile_check.py; tests/test-profile.py fails if
+  code reads a `cfg '.key'` the template lacks. A renamed/removed key goes into REMOVED (hint).
 - Personal data never goes into this repo: defaults, example, README and stacks use generic
   names (sysadmin, smbuser, pools tank/flash, /mnt/tank, TZ Etc/UTC). Release checklist:
   RELEASE.md.
@@ -68,7 +75,8 @@ Each lib file starts with `# @file name.sh` and `# @brief one line`.
 - Preflight never changes anything; a failed check stops the script.
 - Never touch data disks or pools unless a spec says so.
 - Secrets only in the private profile (perfil.yaml 0600) or /root/omve.secrets; never in the repo.
-- User-facing messages of the omve script in Spanish; SpyTower texts only in www/lang/*.json
+- All user-facing text of the omve script, omve-nightly and profile_check is in English (user's choice
+  2026-12-08); SpyTower texts only in www/lang/*.json
   (6 languages, run tests/test-lang.py); code, comments and agent docs in English.
 - `shellcheck -x -S style` clean; `set -Eeuo pipefail` in the entry point.
 - Prompts read /dev/tty (`have_tty`), never stdin: blocks run inside `while read` loops.
@@ -86,7 +94,7 @@ host-passthrough (nested virt), UEFI without Secure Boot, system disk on USB bus
 models and serial numbers (same /dev/disk/by-id names as the private profile; the 2 SSDs report
 "not rotational"), set by tmp/vm-disknames.sh (git-ignored: private serials; VM off; re-run after a
 snapshot revert, fulltest.sh does it), and a second USB disk of 16 GiB (serial ESPEJO0001, boot
-order 2) as the system disk mirror (B8).
+order 2), left from the removed system disk mirror (unused now; fulltest.sh still blanks it).
 Take a libvirt snapshot before each stage test so it can be rolled back (VM shut off).
 shellcheck is not installed on the laptop: run it inside the VM (`apt install shellcheck`).
 Full test = revert snapshot `limpio-sin-extras`, copy repo to /root/omve + profile + secrets

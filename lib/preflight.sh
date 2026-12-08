@@ -35,8 +35,8 @@ url_reachable() {
 
 # @description AC1: must run as root.
 check_root() {
-  if (( EUID == 0 )); then ok "Ejecutado como root"
-  else fail "Hay que ejecutarlo como root (entra como root o usa: sudo $0)"; fi
+  if (( EUID == 0 )); then ok "Running as root"
+  else fail "Must run as root (log in as root or use: sudo $0)"; fi
 }
 
 # @description AC2: Debian 13 on amd64.
@@ -45,9 +45,9 @@ check_os() {
   id=$(. /etc/os-release && echo "$ID"); ver=$(. /etc/os-release && echo "$VERSION_ID")
   arch=$(dpkg --print-architecture)
   if [[ "$id" == "debian" && "$ver" == "13" && "$arch" == "amd64" ]]; then
-    ok "Debian 13 de 64 bits (amd64)"
+    ok "Debian 13 64-bit (amd64)"
   else
-    fail "Sistema no soportado: $id $ver ($arch). OMVE necesita Debian 13 amd64"
+    fail "Unsupported system: $id $ver ($arch). OMVE needs Debian 13 amd64"
   fi
 }
 
@@ -56,8 +56,8 @@ check_omv() {
   local v
   v=$(dpkg-query -W -f='${Version}' openmediavault 2>/dev/null || true)
   if [[ "$v" == 8.* ]]; then ok "OpenMediaVault $v"
-  elif [[ -z "$v" ]]; then fail "OpenMediaVault no está instalado. Instálalo desde la ISO oficial de OMV 8"
-  else fail "OpenMediaVault $v no soportado: OMVE necesita la versión 8"; fi
+  elif [[ -z "$v" ]]; then fail "OpenMediaVault is not installed. Install it from the official OMV 8 ISO"
+  else fail "OpenMediaVault $v not supported: OMVE needs version 8"; fi
 }
 
 # @description Report whether omv-extras is installed (OMVE installs it when missing).
@@ -65,20 +65,23 @@ check_omvextras() {
   if pkg_installed openmediavault-omvextrasorg; then
     ok "omv-extras $(dpkg-query -W -f='${Version}' openmediavault-omvextrasorg)"
   else
-    ok "omv-extras no está instalado: lo instalará OMVE"
+    ok "omv-extras is not installed: OMVE will install it"
   fi
 }
 
-# @description AC5: hardware virtualization present and enabled.
+# @description AC5: hardware virtualization present and enabled (only when the profile turns
+#   virtual machines on, spec 0.13 AC3).
 check_virtualization() {
-  if ! grep -Eqw 'vmx|svm' /proc/cpuinfo; then
-    fail "La CPU no muestra virtualización (Intel VT-x / AMD-V)."
-    info "Actívala en la BIOS/UEFI (Intel Virtualization Technology o SVM Mode) y vuelve a intentarlo."
+  if [[ "$(cfg '.virtualization.enabled')" != "true" ]]; then
+    ok "Virtual machines turned off in the profile: KVM is not installed"
+  elif ! grep -Eqw 'vmx|svm' /proc/cpuinfo; then
+    fail "The CPU shows no virtualization (Intel VT-x / AMD-V)."
+    info "Turn it on in the BIOS/UEFI (Intel Virtualization Technology or SVM Mode) and try again."
   elif [[ ! -e /dev/kvm ]]; then
-    fail "La CPU tiene virtualización pero está desactivada (no existe /dev/kvm)."
-    info "Actívala en la BIOS/UEFI (Intel Virtualization Technology o SVM Mode)."
+    fail "The CPU has virtualization but it is off (no /dev/kvm)."
+    info "Turn it on in the BIOS/UEFI (Intel Virtualization Technology or SVM Mode)."
   else
-    ok "Virtualización por hardware activa (/dev/kvm)"
+    ok "Hardware virtualization on (/dev/kvm)"
   fi
 }
 
@@ -86,9 +89,9 @@ check_virtualization() {
 check_internet() {
   local url bad=0
   for url in "${OMVE_REPO_URLS[@]}"; do
-    url_reachable "$url" || { fail "Sin acceso a ${url%%/dists*}"; bad=1; }
+    url_reachable "$url" || { fail "No access to ${url%%/dists*}"; bad=1; }
   done
-  (( bad )) || ok "Acceso a los repositorios (Debian, OMV, omv-extras, Proxmox, Docker)"
+  (( bad )) || ok "Repositories reachable (Debian, OMV, omv-extras, Proxmox, Docker)"
 }
 
 # @description AC8: report where the system lives and whether the disk care applies.
@@ -96,23 +99,23 @@ check_system_disk() {
   local disk tran
   disk=$(system_disk); tran=$(system_disk_tran)
   if care_enabled; then
-    ok "Sistema en /dev/$disk (${tran:-desconocido}): se aplicarán los cuidados para escribir poco"
+    ok "System on /dev/$disk (${tran:-unknown}): low-write care will be applied"
   else
-    ok "Sistema en /dev/$disk (${tran:-desconocido}): sin cuidados (system.care: false)"
+    ok "System on /dev/$disk (${tran:-unknown}): no care (system.care: false)"
   fi
 }
 
 # @description Run every preflight check; stop if any failed (AC7).
 preflight() {
-  title "Comprobaciones previas"
+  title "Preflight checks"
   OMVE_FAILURES=0
   check_root
-  (( EUID == 0 )) || die "No se ha cambiado nada."
+  (( EUID == 0 )) || die "Nothing was changed."
   check_os
   check_omv
   check_omvextras
   check_virtualization
   check_internet
   check_system_disk
-  (( OMVE_FAILURES == 0 )) || die "$OMVE_FAILURES comprobación(es) fallida(s). No se ha cambiado nada."
+  (( OMVE_FAILURES == 0 )) || die "$OMVE_FAILURES check(s) failed. Nothing was changed."
 }

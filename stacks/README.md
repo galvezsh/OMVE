@@ -13,7 +13,7 @@ to its data. Copy `.env.example` to `.env` (root-only, 0600) and fill it.
 ├── nextcloud/   config/  data/ (dataset) db/ (dataset, recordsize 8K) — snapshotted together
 ├── wireguard/   config/
 ├── duckdns/
-└── filebrowser/ config.yaml  data/
+└── filebrowser/ data/
 <bulk pool>/media/  movies/ series/ cartoons/ photos/    group omve-media, setgid + default ACL
 <bulk pool>/downloads/                                     same pool: moves to media are instant
 ```
@@ -31,6 +31,9 @@ to its data. Copy `.env.example` to `.env` (root-only, 0600) and fill it.
   the OMVE dashboard treats them as must-run (stopped = red issue) and SpyTower restarts them
   when they stay unhealthy (Docker never does). The ★ on the page can
   override it either way.
+- `omve.backup.db` label on database containers (`postgres`, `mariadb` or `sqlite:/path/in/the/
+  container`): the nightly backup (Block 9) dumps them first, so the copy holds a database that
+  can really be restored (nextcloud-db has `postgres`).
 - `omve.update: "auto"` on every stack: updated every 14 days with a ZFS snapshot first (use
   "notify" to only be told). Postgres (17) and Redis (7) have their major pinned, so they only
   get patches. Nextcloud: give it its own dataset with data/ and db/ as children so the

@@ -24,7 +24,7 @@ t() {
 # Send one e-mail to root (UTF-8).
 send() {
   printf '%s\n' "$2" | mail -a "Content-Type: text/plain; charset=UTF-8" -s "$1" root
-  logger -t omve-alert "enviado: $1"
+  logger -t omve-alert "sent: $1"
 }
 
 # One structured journal entry that omve-events turns into a SpyTower event.

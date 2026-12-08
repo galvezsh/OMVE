@@ -22,6 +22,13 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     const EVENTS_STATE = "/var/lib/omve/events.state.json";  // omve-events' last run
     const EVENTS_SPOOL = "/var/lib/omve/events.spool.jsonl"; // while the dataset is missing
     const EVENTS_MAX = 5000;
+    const VERSION_FILE = "/etc/omve/version";      // OMVE version that last configured the server
+    const ARRAY_FILE = "/etc/omve/array.json";      // array tier and its disks (omve storage)
+    const NIGHTLY_CONF = "/etc/omve/nightly.json";    // what the nightly job does (omve backup)
+    const NIGHTLY_FILE = "/var/lib/omve/nightly.json"; // its last result (omve-nightly)
+    const SYNC_WARN = 2 * 86400;                      // parity not synced: yellow, then red
+    const SYNC_BAD = 7 * 86400;
+    const BACKUP_BAD = 2 * 86400;                     // no good backup for 2 days: red
 
     /** Language of the texts of this request (page: its own; mails and OMV cards: server default). */
     private $lang = "en";
@@ -46,6 +53,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         $this->registerMethod("setCritical");
         $this->registerMethod("dismissIssue");
         $this->registerMethod("restoreIssues");
+        $this->registerMethod("ackEvents");
     }
 
     // ---- helpers -------------------------------------------------------------------------
@@ -101,6 +109,8 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         return [
             "critical" => ["container" => $norm($c["critical"]["container"] ?? []), "vm" => $norm($c["critical"]["vm"] ?? [])],
             "dismissed" => $c["dismissed"] ?? [],
+            // evack.<tile> = {ts, prev}: events up to ts are reviewed (Eventos tiles).
+            "evack" => is_array($c["evack"] ?? null) ? $c["evack"] : [],
         ];
     }
 
@@ -110,6 +120,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         @mkdir(dirname(self::CONF), 0755, true);
         $tmp = self::CONF . ".tmp";
         foreach (["container", "vm"] as $k) $c["critical"][$k] = (object) $c["critical"][$k];
+        $c["evack"] = (object) ($c["evack"] ?? []);
         file_put_contents($tmp, json_encode($c, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) . "\n");
         rename($tmp, self::CONF);
     }
@@ -308,6 +319,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             "hostname" => gethostname(),
             "version" => sprintf("%s (%s)", $prd->getVersion(), $prd->getVersionName()),
             "kernel" => sprintf("%s %s", $u["sysname"], $u["release"]),
+            "omve" => trim(strval(@file_get_contents(self::VERSION_FILE))),
             "cpuUtilization" => $this->cpuBusy(),
             "memTotal" => $mem["mem"]["total"], "memUsed" => $mem["mem"]["used"],
             "availablePkgUpdates" => $updates,
@@ -501,10 +513,19 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
                 "rows" => $rows,
             ];
         }
+        $bulk = $this->bulkState($now);
+        if ($bulk) {
+            foreach ($bulk["disks"] as $i => $d) {
+                $sd = $d["present"] ? $this->smartFor("/dev/disk/by-id/" . $d["id"], $sm["disks"]) : null;
+                $bulk["disks"][$i]["disk"] = $sd ? $this->diskInfo($sd, $now) : null;
+                $bulk["disks"][$i]["name"] = preg_replace('/^(ata|nvme|scsi|usb)-/', "", $d["id"]);
+                if ($sd) $inPool[$sd["id"] ?? $d["id"]] = true;
+            }
+        }
         $others = [];
         foreach ($sm["disks"] as $id => $d) if (!isset($inPool[$id])) $others[] = $this->diskInfo($d, $now);
         return [
-            "pools" => $pools, "others" => $others,
+            "pools" => $pools, "others" => $others, "bulk" => $bulk,
             "smartAge" => $sm["time"] ? $this->duration(max(0, $now - $sm["time"])) : null,
         ];
     }
@@ -553,6 +574,144 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             foreach ($notes as $n) {
                 if ($n["level"] !== "none") $add("smart:$id:{$n['code']}", $n["level"], $this->t("i_disk", ["disk" => $short, "text" => $n["text"]]));
             }
+        }
+    }
+
+    // ---- array tier, parity and backups (files written by omve and omve-nightly) -----------------
+
+    private function jsonFile(string $f): array
+    {
+        return json_decode(@file_get_contents($f) ?: "{}", true) ?: [];
+    }
+
+    /** A folder is a mount when it sits on another device than its parent (stat only: no disk I/O). */
+    private function isMount(string $dir): bool
+    {
+        $a = @stat($dir);
+        $b = @stat(dirname($dir));
+        return $a !== false && $b !== false && $a["dev"] !== $b["dev"];
+    }
+
+    /** Age text and level of a time: [text, level] with warn/bad limits in seconds. */
+    private function ageLevel(int $ts, int $now, int $warn, int $bad): array
+    {
+        $age = max(0, $now - $ts);
+        return [$this->duration($age), $age > $bad ? "bad" : ($age > $warn ? "warn" : "ok")];
+    }
+
+    /**
+     * The array tier: its disks (present, mounted, space by statfs) and the parity state
+     * (last sync, held, scrub, errors) with its level. Null without array.
+     */
+    private function bulkState(int $now): ?array
+    {
+        $c = $this->jsonFile(self::ARRAY_FILE);
+        if (!$c) return null;
+        $name = strval($c["name"] ?? "");
+        $p = $this->jsonFile(self::NIGHTLY_FILE)["parity"] ?? [];
+        $since = intval(@filemtime(self::ARRAY_FILE) ?: $now);
+        $disks = [];
+        foreach ($c["disks"] ?? [] as $d) {
+            $id = strval($d["id"] ?? "");
+            $dir = strval($d["dir"] ?? "");
+            $present = $id !== "" && file_exists("/dev/disk/by-id/$id");
+            $mounted = $present && $dir !== "" && $this->isMount($dir);
+            $tot = $mounted ? floatval(@disk_total_space($dir)) : 0;
+            $free = $mounted ? floatval(@disk_free_space($dir)) : 0;
+            $disks[] = ["label" => strval($d["label"] ?? ""), "role" => strval($d["role"] ?? "data"), "id" => $id,
+                "present" => $present, "mounted" => $mounted,
+                "used" => $tot > 0 ? $this->bytes($tot - $free) : null, "size" => $tot > 0 ? $this->bytes($tot) : null,
+                "pct" => $tot > 0 ? intval(round(($tot - $free) * 100 / $tot)) : null];
+        }
+        $res = strval($p["result"] ?? "");
+        $last = intval($p["last_sync"] ?? 0);
+        if ($last > 0) [$ago, $lvl] = $this->ageLevel($last, $now, self::SYNC_WARN, self::SYNC_BAD);
+        else [$ago, $lvl] = ["", ($now - $since) > self::SYNC_WARN ? "warn" : "none"];
+        $sync = ["result" => $res, "ago" => $ago, "level" => $lvl, "removed" => intval($p["removed"] ?? 0),
+            "error" => strval($p["error"] ?? ""), "changes" => $p["changes"] ?? null,
+            "text" => $last > 0 ? $this->t("sync_ok", ["ago" => $ago]) : $this->t("sync_never")];
+        if ($res === "held") $sync["text"] = $this->t("sync_held", ["n" => $sync["removed"]]) . " · " . $sync["text"];
+        if ($res === "failed") $sync["text"] = $this->t("sync_failed", ["error" => $sync["error"]]) . " · " . $sync["text"];
+        $sc = $p["scrub"] ?? null;
+        $scrub = $sc ? ["text" => ($sc["result"] ?? "") === "failed"
+                ? $this->t("pscrub_failed", ["error" => strval($sc["error"] ?? "")])
+                : $this->t("pscrub_ok", ["ago" => $this->duration(max(0, $now - intval($sc["last"] ?? $now)))]),
+            "level" => ($sc["result"] ?? "") === "failed" ? "bad" : "ok"]
+            : ["text" => $this->t("pscrub_never"), "level" => "none"];
+        $ch = $p["changes"] ?? null;
+        return ["name" => $name, "mountpoint" => strval($c["mountpoint"] ?? ""), "pool" => strval($c["pool"] ?? ""),
+            "disks" => $disks, "sync" => $sync, "scrub" => $scrub, "errors" => intval($p["errors"] ?? 0),
+            "changes" => $ch ? $this->t("sync_changes", ["a" => intval($ch["added"] ?? 0),
+                "u" => intval($ch["updated"] ?? 0), "r" => intval($ch["removed"] ?? 0)]) : ""];
+    }
+
+    /** The nightly backups: last good one, archives, size, dumps, check. Null when off. */
+    private function backupState(int $now): ?array
+    {
+        $conf = $this->jsonFile(self::NIGHTLY_CONF);
+        if (empty($conf["backup"]["enabled"])) return null;
+        $n = $this->jsonFile(self::NIGHTLY_FILE);
+        $b = $n["backup"] ?? [];
+        $since = intval(@filemtime(self::NIGHTLY_CONF) ?: $now);
+        $lastOk = intval($b["last_ok"] ?? 0);
+        if ($lastOk > 0) {
+            [$ago, $lvl] = $this->ageLevel($lastOk, $now, self::BACKUP_BAD, self::BACKUP_BAD);
+            $text = $this->t("bk_last_ok", ["ago" => $ago]);
+        } else {
+            [$ago, $lvl] = ["", ($now - $since) > self::BACKUP_BAD ? "bad" : "none"];
+            $text = $this->t("bk_never");
+        }
+        $res = strval($b["result"] ?? "");
+        if ($res === "failed") $lvl = "bad";
+        $ck = $b["check"] ?? null;
+        $dumps = [];
+        foreach ($b["dumps"] ?? [] as $d) $dumps[] = ["name" => strval($d["name"] ?? ""), "ok" => !empty($d["ok"]),
+            "error" => strval($d["error"] ?? "")];
+        return ["text" => $text, "level" => $lvl, "result" => $res, "ago" => $ago, "error" => strval($b["error"] ?? ""),
+            "warning" => strval($b["warning"] ?? ""), "running" => !empty($n["running"]),
+            "archives" => intval($b["archives"] ?? 0),
+            "repo" => isset($b["repo_size"]) ? $this->bytes(floatval($b["repo_size"])) : "—",
+            "data" => isset($b["last"]["size"]) ? $this->bytes(floatval($b["last"]["size"])) : "—",
+            "dumps" => $dumps,
+            "check" => $ck ? (($ck["result"] ?? "") === "failed"
+                ? $this->t("bk_check_failed", ["error" => strval($ck["error"] ?? "")])
+                : $this->t("bk_check_ok", ["ago" => $this->duration(max(0, $now - intval($ck["last"] ?? $now)))]))
+                : $this->t("bk_check_never"),
+            "checkLevel" => $ck && ($ck["result"] ?? "") === "failed" ? "bad" : "ok"];
+    }
+
+    /** Issues of the array tier, the parity and the backups (spec 0.17 AC3). */
+    private function nightlyIssues(callable $add): void
+    {
+        $now = time();
+        $bk = $this->bulkState($now);
+        if ($bk) {
+            $n = $bk["name"];
+            $snap = "/services/snapraid";
+            foreach ($bk["disks"] as $d) {
+                if (!$d["present"]) $add("bulk:$n:missing:{$d['label']}", "bad", $this->t("i_bulk_missing", ["name" => $n, "label" => $d["label"],
+                    "disk" => preg_replace('/^(ata|nvme|scsi|usb)-/', "", $d["id"])]));
+                elseif (!$d["mounted"]) $add("bulk:$n:unmounted:{$d['label']}", "bad", $this->t("i_bulk_unmounted", ["name" => $n, "label" => $d["label"]]));
+            }
+            $s = $bk["sync"];
+            if ($s["result"] === "failed") $add("bulk:$n:sync-failed", "bad", $this->t("i_sync_failed", ["name" => $n, "error" => $s["error"]]), $snap, $this->t("open_snapraid"));
+            if ($s["result"] === "held") $add("bulk:$n:sync-held", "warn", $this->t("i_sync_held", ["name" => $n, "n" => $s["removed"]]), $snap, $this->t("open_snapraid"));
+            if ($s["ago"] !== "" && $s["level"] !== "ok") $add("bulk:$n:sync-old", $s["level"], $this->t("i_sync_old", ["name" => $n, "ago" => $s["ago"]]), $snap, $this->t("open_snapraid"));
+            if ($s["ago"] === "" && $s["level"] === "warn") $add("bulk:$n:sync-never", "warn", $this->t("i_sync_never", ["name" => $n]), $snap, $this->t("open_snapraid"));
+            if ($bk["errors"] > 0) $add("bulk:$n:errors", "bad", $this->t("i_parity_errors", ["name" => $n, "n" => $bk["errors"]]), $snap, $this->t("open_snapraid"));
+            if ($bk["scrub"]["level"] === "bad") $add("bulk:$n:scrub", "bad", $this->t("i_pscrub_failed", ["name" => $n]), $snap, $this->t("open_snapraid"));
+        }
+        $b = $this->backupState($now);
+        if ($b) {
+            $borg = "/services/borgbackup/repos";
+            if ($b["result"] === "failed") $add("backup:failed", "bad", $this->t("i_backup_failed", ["error" => $b["error"]]), $borg, $this->t("open_borg"));
+            elseif ($b["ago"] !== "" && $b["level"] === "bad") $add("backup:old", "bad", $this->t("i_backup_old", ["ago" => $b["ago"]]), $borg, $this->t("open_borg"));
+            elseif ($b["ago"] === "" && $b["level"] === "bad") $add("backup:never", "bad", $this->t("i_backup_never"));
+            foreach ($b["dumps"] as $d) {
+                if (!$d["ok"]) $add("backup:dump:{$d['name']}", "bad", $this->t("i_dump_failed", ["name" => $d["name"],
+                    "error" => $d["error"] === "stopped" ? $this->t("dump_stopped") : $d["error"]]));
+            }
+            if ($b["checkLevel"] === "bad") $add("backup:check", "bad", $this->t("i_check_failed"), $borg, $this->t("open_borg"));
         }
     }
 
@@ -685,6 +844,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             "store" => $dir === "" ? "none" : ($state["store"] ?? "ok"),
             "lastRun" => intval($state["last_run"] ?? 0),
             "keepMonths" => intval($conf["KEEP_MONTHS"]),
+            "acks" => $this->eventAcks(),
             "time" => $now,
         ];
     }
@@ -692,13 +852,6 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     // ---- data ----------------------------------------------------------------------------
 
     /** Everything the OMVE page needs, in one call. */
-    /** Seconds of an interval like "30m" or "1h" (the mirror's EVERY); 3600 when unreadable. */
-    private function everySeconds(string $e): int
-    {
-        if (!preg_match('/^([0-9]+)([mh])$/', $e, $m)) return 3600;
-        return intval($m[1]) * ($m[2] === "h" ? 3600 : 60);
-    }
-
     /** Model, serial, size and /dev path of a whole disk, or null. */
     private function diskId(string $dev): ?array
     {
@@ -710,67 +863,61 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     }
 
     /**
-     * System disk and its mirror (OMVE Block 8): /etc/omve/mirror.conf (DISK, EVERY, WARN),
-     * the last result of omve-mirror (/var/lib/omve/mirror.json) and both disks as they are now.
-     * "booted" = the server runs from the mirror disk (the main one failed).
+     * System disk and its weekly image (OMV's backup plugin, set up by OMVE: health.system_backup;
+     * timer omve-sysbackup). Read from the plugin's own settings and folder: image sets are the
+     * files backup-omv-<date>_<time>.* in <shared folder>/omvbackup. "state": ok, running, failed
+     * (last run, until a reboot), stale (newest image older than 9 days), pending (none yet,
+     * first run still to come) or none (no image is set up).
      */
     private function sysDisk(): array
     {
-        $conf = [];
-        foreach (@file("/etc/omve/mirror.conf", FILE_IGNORE_NEW_LINES) ?: [] as $l) {
-            if (preg_match('/^([A-Z]+)=(.*)$/', $l, $m)) $conf[$m[1]] = trim($m[2]);
-        }
-        $st = json_decode(@file_get_contents("/var/lib/omve/mirror.json") ?: "{}", true) ?: [];
         $root = trim($this->run(["findmnt", "-no", "SOURCE", "/"])[0] ?? "");
         $pk = $root ? trim($this->run(["lsblk", "-no", "PKNAME", $root])[0] ?? "") : "";
         $main = $pk ? $this->diskId("/dev/$pk") : null;
-        $id = strval($conf["DISK"] ?? "");
-        $mirror = null;
-        if ($id !== "") {
-            $link = "/dev/disk/by-id/" . basename($id);
-            $dev = file_exists($link) ? strval(realpath($link)) : "";
-            $mirror = $dev ? $this->diskId($dev) : null;
-            if (!$mirror) {   // unplugged: what the last sync saw
-                $mirror = ["model" => strval($st["model"] ?? ""), "serial" => strval($st["serial"] ?? ""),
-                    "size" => !empty($st["size"]) ? $this->bytes(floatval($st["size"])) : "", "dev" => ""];
+        $img = ["state" => "none", "method" => "", "keep" => 0, "count" => 0, "last" => 0, "next" => 0, "share" => ""];
+        try {
+            $cfg = \OMV\Config\Database::getInstance()->get("conf.system.backup");
+            $ref = strval($cfg->get("sharedfolderref"));
+            if ($ref !== "" && file_exists("/etc/systemd/system/omve-sysbackup.timer")) {
+                $sf = \OMV\Config\Database::getInstance()->get("conf.system.sharedfolder", $ref);
+                $dir = rtrim(strval(\OMV\Rpc\Rpc::call("ShareMgmt", "getPath", ["uuid" => $ref],
+                    $this->getAdminContext())), "/") . "/omvbackup";
+                $sets = [];
+                foreach (glob("$dir/backup-omv-*") ?: [] as $f) {
+                    if (preg_match('/^backup-omv-(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})\./', basename($f), $m)) {
+                        $sets[$m[1] . " " . $m[2] . ":" . $m[3] . ":" . $m[4]] = true;
+                    }
+                }
+                krsort($sets);
+                $show = [];   // the service's state and result, the timer's next run (one call each)
+                foreach ([["omve-sysbackup.service", "ActiveState,Result"], ["omve-sysbackup.timer", "NextElapseUSecRealtime"]] as [$u, $p]) {
+                    foreach ($this->run(["systemctl", "show", $u, "-p", $p]) as $l) {
+                        if (preg_match('/^(\w+)=(.*)$/', $l, $m) && $m[2] !== "") $show[$m[1]] = $m[2];
+                    }
+                }
+                $running = ($show["ActiveState"] ?? "") === "activating";
+                $keys = array_keys($sets);
+                if ($running && $keys) array_shift($keys);   // the newest set is still being written
+                $last = $keys ? intval(strtotime($keys[0])) : 0;
+                $next = isset($show["NextElapseUSecRealtime"]) ? intval(strtotime($show["NextElapseUSecRealtime"])) : 0;
+                $state = $running ? "running" : ((($show["Result"] ?? "success") !== "success") ? "failed"
+                    : ($last === 0 ? "pending" : ((time() - $last > 9 * 86400) ? "stale" : "ok")));
+                $img = ["state" => $state, "method" => strval($cfg->get("method")), "keep" => intval($cfg->get("keep")),
+                    "count" => count($keys), "last" => $last, "next" => $next, "share" => strval($sf->get("name"))];
             }
-            $mirror["present"] = $dev !== "";
+        } catch (\Throwable $e) {
+            // backup plugin not installed or not set up: "none"
         }
-        $booted = $mirror && $mirror["present"] && $main && $mirror["dev"] === $main["dev"];
-        $every = strval($conf["EVERY"] ?? "1h");
-        return [
-            "main" => $main,
-            "mirror" => $mirror,
-            "every" => $every,
-            "everySecs" => $this->everySeconds($every),
-            "warn" => ($conf["WARN"] ?? "1") === "1",
-            "state" => $booted ? "booted_from_mirror" : strval($st["state"] ?? "pending"),
-            "check" => strval($st["check"] ?? "pending"),
-            "error" => strval($st["error"] ?? ""),
-            "lastOk" => intval($st["last_ok"] ?? 0),
-            "lastTry" => intval($st["last_try"] ?? 0),
-            "changed" => isset($st["changed"]) ? $this->bytes(floatval($st["changed"])) : "",
-        ];
+        return ["main" => $main, "image" => $img];
     }
 
-    /** Issues of the system disk mirror (AC11). */
-    private function mirrorIssues(array $sd, callable $add): void
+    /** Issues of the system disk's weekly image (it replaces a second system disk). */
+    private function imageIssues(array $sd, callable $add): void
     {
-        $m = $sd["mirror"];
-        if (!$m) {
-            if ($sd["warn"]) $add("sys:nomirror", "warn", $this->t("i_sys_nomirror"));
-            return;
-        }
-        $sn = $m["serial"] !== "" ? $m["serial"] : "?";
-        if ($sd["state"] === "booted_from_mirror") {
-            $add("sys:mirror:booted", "bad", $this->t("i_mirror_booted"));
-        } elseif (!$m["present"]) {
-            $add("sys:mirror:missing", "warn", $this->t("i_mirror_missing", ["sn" => $sn]));
-        } elseif (in_array($sd["state"], ["failed", "not_prepared"], true)) {
-            $add("sys:mirror:failed", "bad", $this->t("i_mirror_failed", ["sn" => $sn, "error" => $sd["error"]]));
-        } elseif ($sd["state"] !== "syncing" && $sd["lastOk"] > 0 && time() - $sd["lastOk"] > 3 * $sd["everySecs"]) {
-            $add("sys:mirror:stale", "bad", $this->t("i_mirror_stale", ["ago" => $this->duration(time() - $sd["lastOk"])]));
-        }
+        $i = $sd["image"];
+        if ($i["state"] === "none") $add("sys:image:none", "warn", $this->t("i_image_none"));
+        elseif ($i["state"] === "failed") $add("sys:image:failed", "bad", $this->t("i_image_failed"));
+        elseif ($i["state"] === "stale") $add("sys:image:stale", "bad", $this->t("i_image_stale", ["ago" => $this->duration(time() - $i["last"])]));
     }
 
     public function getOverview($params, $context)
@@ -792,8 +939,11 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             "server" => $this->serverTiles($info, $issues),
             "containers" => $containers,
             "vms" => $vms,
+            "docker" => file_exists("/usr/bin/docker"),   // containers card/events only with Docker (docker.enabled: false installs none)
+            "virt" => file_exists("/usr/bin/virsh"),   // VM card only with libvirt (virtualization.enabled: false installs none)
             "storage" => $storage,
             "system" => $sys,
+            "backup" => $this->backupState(time()),   // Borg card, shown after the system disk
             // Who is logged in, as OMV's own login returns it: the page hands it to the OMV tabs
             // it opens (OMV's web UI keeps it per browser tab). Only admins reach this method.
             "session" => [
@@ -866,18 +1016,23 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         }
         // Pools: state, disk errors, scrub and SMART (detail in diskIssues); here only the space.
         $this->diskIssues($add);
+        $this->nightlyIssues($add);
         foreach ($storage as $d) {
             $n = $d["name"];
             if ($n !== "Root" && $d["health"] !== "ONLINE") continue;   // already reported above
             if ($d["level"] === "bad") $add("disk:$n:full", "bad", $this->t("i_full", ["n" => $n, "pct" => $d["pct"]]));
             elseif ($d["level"] === "warn") $add("disk:$n:filling", "warn", $this->t("i_filling", ["n" => $n, "pct" => $d["pct"]]));
         }
-        $this->mirrorIssues($sys ?? $this->sysDisk(), $add);
+        $this->imageIssues($sys ?? $this->sysDisk(), $add);
         // Container image updates (omve-update): failed automatic updates are red; new versions
         // of containers not updated automatically are yellow.
         $u = json_decode(@file_get_contents("/var/lib/omve/updates.json") ?: "{}", true) ?: [];
         foreach ($u["failed"] ?? [] as $f) {
-            $add("update:{$f['stack']}:failed", "bad", $this->t("i_upd_failed", ["stack" => $f["stack"], "snap" => $f["snapshot"]]));
+            if ($f["rolled_back"] ?? false) {   // back on the previous version by itself: working
+                $add("update:{$f['stack']}:failed", "warn", $this->t("i_upd_rolled_back", ["stack" => $f["stack"]]));
+            } else {
+                $add("update:{$f['stack']}:failed", "bad", $this->t("i_upd_failed", ["stack" => $f["stack"], "snap" => $f["snapshot"]]));
+            }
         }
         $manual = array_values(array_unique(array_column(array_filter($u["available"] ?? [], fn($a) => ($a["policy"] ?? "notify") !== "auto"), "name")));
         if ($manual) $add("update:images", "warn", $this->t("i_upd_images", ["list" => implode(", ", $manual)]));
@@ -1003,6 +1158,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         $up = intval(floatval(explode(" ", trim(@file_get_contents("/proc/uptime") ?: "0"))[0]));
         $tile("uptime", $this->t("t_uptime"), $this->duration($up), $this->duration($up), "none");
         $tile("omv", "OMV", preg_replace('/\s*\(.*\)$/', "", strval($info["version"] ?? "—")), "", "none");
+        if (($info["omve"] ?? "") !== "") $tile("omve", "OMVE", strval($info["omve"]), "", "none");
         $tile("kernel", "Kernel", preg_replace('/^Linux\s+/', "", strval($info["kernel"] ?? "—")), "", "none");
         return $tiles;
     }
@@ -1117,6 +1273,18 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             $result[] = ["name" => $name, "pct" => intval(round($pct)), "used" => $this->bytes($alloc),
                 "size" => $this->bytes($size), "health" => $health, "level" => $level];
         }
+        // array: the MergerFS total (statfs of the pool: MergerFS asks each disk, none wakes up).
+        $c = $this->jsonFile(self::ARRAY_FILE);
+        if ($c && $this->isMount(strval($c["pool"] ?? "")) ) {
+            $tot = floatval(@disk_total_space($c["pool"]));
+            $free = floatval(@disk_free_space($c["pool"]));
+            $pct = $tot > 0 ? ($tot - $free) * 100 / $tot : 0;
+            $all = true;
+            foreach ($c["disks"] ?? [] as $d) if (!$this->isMount(strval($d["dir"] ?? ""))) $all = false;
+            $result[] = ["name" => strval($c["name"]), "pct" => intval(round($pct)), "used" => $this->bytes($tot - $free),
+                "size" => $this->bytes($tot), "health" => $all ? "ONLINE" : "DEGRADED",
+                "level" => $all ? $this->pctLevel($pct, 80, 90) : "bad"];
+        }
         return $result;
     }
 
@@ -1153,5 +1321,32 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         $conf["dismissed"] = [];
         $this->saveConf($conf);
         return 0;
+    }
+
+    /** "Reviewed up to" time per Eventos tile (security, containers, system); 0 = never. */
+    private function eventAcks(): array
+    {
+        $ack = $this->loadConf()["evack"];
+        $out = [];
+        foreach (["security", "containers", "system"] as $k) $out[$k] = intval($ack[$k]["ts"] ?? 0);
+        return $out;
+    }
+
+    /**
+     * Mark a tile's events as reviewed up to upTo (the newest event the page showed; never in
+     * the future), or with upTo 0 go back to the previous mark. Returns the marks.
+     */
+    public function ackEvents($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        $this->validateMethodParams($params, "rpc.omve.ackevents");
+        $conf = $this->loadConf();
+        $k = $params["kind"];
+        $cur = $conf["evack"][$k] ?? ["ts" => 0, "prev" => 0];
+        $upTo = min(intval($params["upTo"]), time());
+        if ($upTo > 0) $conf["evack"][$k] = ["ts" => max($upTo, intval($cur["ts"] ?? 0)), "prev" => intval($cur["ts"] ?? 0)];
+        else $conf["evack"][$k] = ["ts" => intval($cur["prev"] ?? 0), "prev" => 0];
+        $this->saveConf($conf);
+        return $this->eventAcks();
     }
 }

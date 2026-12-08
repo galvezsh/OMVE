@@ -2,8 +2,10 @@
 # OMVE image updates (omve-update.timer, daily):
 # - checks every container's image against its registry (no download);
 # - containers labelled omve.update=auto are updated every AUTO_DAYS: ZFS snapshot of the stack's
-#   dataset first, then `docker compose pull && up -d`; if they are not healthy after 3 minutes, a
-#   red issue is recorded and root (OMV e-mail) is told how to roll back (waits up to 10 min);
+#   dataset first, then `docker compose pull && up -d`; if they are not healthy within 10 minutes,
+#   the stack goes back by itself (data from the snapshot, previous images: roll_back), a yellow
+#   issue is recorded and root (OMV e-mail) is told; if going back fails too, the issue is red and
+#   the e-mail says how to do it by hand;
 # - everything else is only reported (yellow issue on the OMVE dashboard).
 set -uo pipefail
 STATE=/var/lib/omve/updates.json
@@ -31,6 +33,41 @@ last_auto=$(jq -r '.last_auto // 0' "$STATE")
 # Remote digest of an image tag, or nothing.
 remote_digest() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest // empty'; }
 
+# Wait until the stack's services run and are healthy. wait_healthy DIR TRIES SERVICE...
+# (one try every 15 s). Prints the services still bad at the end (nothing = all healthy).
+wait_healthy() {
+  local dir=$1 tries=$2 bad=""; shift 2
+  for _ in $(seq 1 "$tries"); do
+    sleep 15
+    bad=$(cd "$dir" && docker compose ps -a --format '{{.Service}} {{.State}} {{.Health}}' "$@" |
+      awk '$2 != "running" || $3 == "unhealthy" || $3 == "starting" {print $1}')
+    [ -z "$bad" ] && break
+  done
+  printf '%s' "$bad"
+}
+
+# Put a failed update back as it was (0.13 AC5): stop the services, roll the stack's own dataset
+# (and its children) back to the snapshot taken before, re-tag the images recorded in old_images,
+# start again and wait for healthy. A stack without its own dataset gets only its images back:
+# rolling back the parent dataset would also undo the other stacks' recent writes.
+# roll_back DIR SNAPSHOT OWN SERVICE... Prints the step that failed (nothing = rolled back).
+roll_back() {
+  local dir=$1 snap=$2 own=$3 fs line id tag; shift 3
+  ( cd "$dir" && docker compose stop "$@" ) >/dev/null 2>&1 || { echo "docker compose stop"; return; }
+  if (( own )) && [ -n "$snap" ]; then
+    while read -r fs; do
+      # -r: also drops snapshots taken after it (none expected within the 10-minute window).
+      zfs rollback -r "$fs@${snap#*@}" >/dev/null 2>&1 || { echo "zfs rollback $fs@${snap#*@}"; return; }
+    done < <(zfs list -H -o name -r -t filesystem "${snap%@*}")
+  fi
+  for line in "${old_images[@]}"; do
+    read -r id tag <<< "$line"
+    docker tag "$id" "$tag" >/dev/null 2>&1 || { echo "docker tag $tag"; return; }
+  done
+  ( cd "$dir" && docker compose up -d --pull never "$@" ) >/dev/null 2>&1 || { echo "docker compose up"; return; }
+  [ -z "$(wait_healthy "$dir" 20 "$@")" ] || echo "health check"
+}
+
 available=(); auto_dirs=()
 while IFS='|' read -r name image policy dir svc; do
   [[ "$image" == *@sha256:* ]] && continue                    # pinned by digest: never updated
@@ -46,29 +83,34 @@ updated=(); failed=(); ran=0
 if (( ${#auto_dirs[@]} )) && (( now - last_auto >= AUTO_DAYS * 86400 )); then
   for dir in $(printf '%s\n' "${auto_dirs[@]}" | cut -d'|' -f1 | sort -u); do
     mapfile -t svcs < <(printf '%s\n' "${auto_dirs[@]}" | awk -F'|' -v d="$dir" '$1 == d {print $2}' | sort -u)
-    ds=$(findmnt -no SOURCE -T "$dir"); snap=""
+    # Images running now ("<image id> <tag>"), to put them back if the update fails (0.13 AC5).
+    mapfile -t old_images < <(cd "$dir" && docker compose ps -a -q "${svcs[@]}" 2>/dev/null |
+      xargs -r docker inspect --format '{{.Image}} {{.Config.Image}}' | sort -u)
+    ds=$(findmnt -no SOURCE -T "$dir"); snap=""; own=0
     if [ "$(findmnt -no FSTYPE -T "$dir")" = "zfs" ]; then
       snap="$ds@omve-update-$(date +%Y%m%d-%H%M)"
       # Own dataset: snapshot it with its children (config/, data/...); else only the dataset that holds it.
-      if [ "$(findmnt -no TARGET -T "$dir")" = "$dir" ]; then zfs snapshot -r "$snap"; else zfs snapshot "$snap"; fi
+      if [ "$(findmnt -no TARGET -T "$dir")" = "$dir" ]; then own=1; zfs snapshot -r "$snap"; else zfs snapshot "$snap"; fi
     fi
     ( cd "$dir" && docker compose pull -q "${svcs[@]}" && docker compose up -d "${svcs[@]}" ) >/dev/null 2>&1
-    # Wait up to 10 min: an app upgrade (e.g. Nextcloud migrating its database) can take a while.
-    for _ in $(seq 1 40); do
-      sleep 15
-      bad=$(cd "$dir" && docker compose ps -a --format '{{.Service}} {{.State}} {{.Health}}' "${svcs[@]}" | awk '$2 != "running" || $3 == "unhealthy" || $3 == "starting" {print $1}')
-      [ -z "$bad" ] && break
-    done
+    bad=$(wait_healthy "$dir" 40 "${svcs[@]}")   # up to 10 min: an app upgrade can migrate its data
     stack=$(basename "$dir")
     if [ -n "$bad" ]; then
+      step=$(roll_back "$dir" "$snap" "$own" "${svcs[@]}")
+      rolled=$([ -z "$step" ] && echo true || echo false)
+      data=$(if (( own )); then t upd_data_snap snap "$snap"; else t upd_data_none; fi)
       # SpyTower "Eventos" (the image changes themselves come from omve-events' container diff).
       printf 'MESSAGE=%s\nSYSLOG_IDENTIFIER=omve-update\nOMVE_EVENT=image_update_fail\nOMVE_OBJ=%s\nOMVE_V=%s\n' \
-        "automatic update failed: $stack (${bad//$'\n'/ })" "$stack" \
-        "$(jq -nc --arg s "$stack" --arg b "${bad//$'\n'/ }" --arg n "$snap" '{stack: $s, bad: $b, snapshot: $n}')" \
+        "automatic update failed: $stack (${bad//$'\n'/ }), rolled back: $rolled${step:+ ($step)}" "$stack" \
+        "$(jq -nc --arg s "$stack" --arg b "${bad//$'\n'/ }" --arg n "$snap" --argjson r "$rolled" \
+          '{stack: $s, bad: $b, snapshot: $n, rolled_back: $r}')" \
         | logger --journald
-      failed+=("$(jq -nc --arg s "$stack" --arg n "$snap" '{stack: $s, snapshot: $n}')")
-      t mail_upd_body stack "$stack" bad "$bad" dir "$dir" snap "${snap:-$(t no_snapshot)}" |
-        mail -a "Content-Type: text/plain; charset=UTF-8" -s "$(t mail_upd_subject stack "$stack")" root
+      failed+=("$(jq -nc --arg s "$stack" --arg n "$snap" --argjson r "$rolled" '{stack: $s, snapshot: $n, rolled_back: $r}')")
+      if [ "$rolled" = true ]; then
+        t mail_upd_body_rb stack "$stack" bad "${bad//$'\n'/ }" data "$data"
+      else
+        t mail_upd_body stack "$stack" bad "${bad//$'\n'/ }" step "$step" dir "$dir" snap "${snap:-$(t no_snapshot)}"
+      fi | mail -a "Content-Type: text/plain; charset=UTF-8" -s "$(t mail_upd_subject stack "$stack")" root
     else
       updated+=("$(jq -nc --arg s "$stack" --arg n "$snap" '{stack: $s, snapshot: $n}')")
     fi

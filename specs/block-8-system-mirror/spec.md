@@ -1,4 +1,7 @@
 # Block 8 — System disk care and mirror
+
+> **MIRROR PART REMOVED 2026-12-08** (owner's decision; system disk care stays): no second system disk. The weekly system image
+> (Block 6, OMV backup plugin) on the array is the safety net; SpyTower shows it instead.
 Status: done (tested on the VM 2026-12-03)
 
 ## Goal

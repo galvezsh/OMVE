@@ -26,7 +26,7 @@ Phase 3: versions + disks
   Done (plugin 0.21.0): apt history.log (inode + offset; first run = whole current file),
   image changes from the container diff (same name, new image id: by hand or automatic),
   omve-update logs only failed automatic updates, `omve` logs every changing run (start_run),
-  zpool status snapshot. VM: scrub, Vault disk offline (DEGRADED) / online (resilver, ONLINE),
+  zpool status snapshot. VM: scrub, tank disk offline (DEGRADED) / online (resilver, ONLINE),
   container recreated with another image, apt purge. Alert events reworded "Aviso por correo:
   …" (they record the notification, not the problem again).
 - [x] T11: Docs (README, AGENTS, CONTEXT), OMVE 0.12.0, commit per phase.

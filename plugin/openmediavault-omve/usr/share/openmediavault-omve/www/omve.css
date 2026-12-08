@@ -48,6 +48,13 @@ body.locked .session-only { display: none !important; }
 .login button { width: 100%; border: none; border-radius: 8px; padding: .6rem; font: inherit; font-weight: 600;
   background: var(--accent); color: #fff; cursor: pointer; }
 .login button:disabled { opacity: .6; cursor: default; }
+.login .pw { position: relative; display: block; }
+.login .pw input { width: 100%; box-sizing: border-box; padding-right: 2.6rem; }
+.login .pw .eye { position: absolute; right: .3rem; top: 50%; transform: translateY(-50%); width: auto; padding: .3rem;
+  background: none; color: var(--muted); border-radius: 6px; line-height: 0; }
+.login .pw .eye:hover, .login .pw .eye:focus-visible { color: var(--text); }
+.login .pw .eye[aria-pressed="true"] .slash { display: none; }
+.login .pw .eye[aria-pressed="false"] .slash { display: inline; }
 .login .err { margin: 0; color: var(--bad); font-size: .85rem; }
 main { max-width: 1400px; margin: 0 auto; padding: 1.25rem 1.5rem 2rem; display: grid; gap: 1.25rem; }
 .notice { padding: .8rem 1rem; border-radius: 10px; background: var(--warn-bg); }
@@ -86,6 +93,7 @@ a.tile:hover { outline: 2px solid var(--accent); }
 .goto:hover, .goto:focus-visible { color: inherit; text-decoration: underline; }
 .issue .goto { color: var(--accent); font-size: .85rem; }
 .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem; }
+.cols.single { grid-template-columns: 1fr; }
 .table { width: 100%; border-collapse: collapse; }
 .table th { text-align: left; color: var(--muted); font-weight: 600; font-size: .8rem;
   text-transform: uppercase; letter-spacing: .04em; padding: .4rem .6rem; border-bottom: 1px solid var(--line); }
@@ -122,7 +130,13 @@ a.tile:hover { outline: 2px solid var(--accent); }
 .bar-info b { color: var(--text); }
 
 /* The two views keep the page grid; [hidden] must win over display: grid. */
-#view-overview, #view-disks, #view-events, #pools { display: grid; gap: 1.25rem; }
+#view-overview, #view-disks, #view-events, #pools, .group { display: grid; gap: 1.25rem; }
+#view-overview > *, #view-disks > *, #view-events > *, #pools > *, .group > * { min-width: 0; }
+/* Discos groups: ZFS, Arrays, Other disks (a small title over their cards). */
+.group { gap: .6rem; }
+.group > h3 { margin: 0 0 0 .2rem; color: var(--muted); font-size: .8rem; font-weight: 650; text-transform: uppercase; letter-spacing: .05em; }
+.group > h3 .count { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: .3rem; }
+#pools { gap: 1.25rem; }
 [hidden] { display: none !important; }
 /* View switch (Resumen / Discos). */
 .views { display: flex; background: var(--none-bg); border-radius: 999px; padding: .2rem; }
@@ -206,6 +220,11 @@ a.tile:hover { outline: 2px solid var(--accent); }
 .evtiles .tile { flex: 1 1 220px; }
 .evtiles .tile .value { white-space: normal; font-size: 1.2rem; }
 .evtiles .tile .sub { color: var(--muted); font-size: .82rem; margin-top: .15rem; }
+.evtiles .tile .ack { color: var(--muted); font-size: .8rem; margin-top: .45rem; }
+.evtiles .tile .ack button { border: 1px solid var(--line); background: none; color: var(--accent); cursor: pointer;
+  border-radius: 999px; padding: .15rem .65rem; font: inherit; }
+.evtiles .tile .ack button:hover, .evtiles .tile .ack button:focus-visible { border-color: var(--accent); }
+.ev.acked { opacity: .5; }
 .evstab .days { display: inline-flex; gap: 3px; align-items: flex-end; height: 1rem; }
 .evstab .days span { width: 7px; border-radius: 2px; background: var(--warn); }
 .evstab .days span.zero { height: 2px !important; background: var(--line); }
@@ -230,9 +249,12 @@ a.tile:hover { outline: 2px solid var(--accent); }
 @media (max-width: 640px) {
   .clock { order: 10; flex-basis: 100%; }
   .card .table thead { display: none; }
-  .card .table tr { display: grid; grid-template-columns: 1fr auto; gap: .2rem .8rem;
+  /* Never wider than the phone: long disk names (by-id) and values wrap inside the card. */
+  .card { min-width: 0; }
+  .card .table, .card .table tbody { display: block; width: 100%; }
+  .card .table tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .2rem .8rem;
     padding: .6rem 0; border-bottom: 1px solid var(--line); }
-  .card .table td { border: none; padding: 0; }
+  .card .table td { border: none; padding: 0; white-space: normal; overflow-wrap: anywhere; min-width: 0; }
   .card .table td:first-child { grid-column: 1 / -1; }
   .card .table td[data-label]::before { content: attr(data-label) ": "; color: var(--muted); font-size: .8rem; }
   .bar-row { grid-template-columns: 5rem 1fr; } .bar-info { grid-column: 1 / -1; }

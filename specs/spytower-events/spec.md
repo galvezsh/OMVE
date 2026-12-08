@@ -57,4 +57,4 @@ traffic per client), tamper-proof hash chain (maybe later).
 
 ## Open questions
 None. (Decided: name "Eventos"; keep 12 months by default, configurable; dataset `use: events`,
-the owner's profile puts it on Core.)
+the owner's profile puts it on flash.)

@@ -14,7 +14,7 @@ write_language() {
     mkdir -p /etc/omve
     printf '%s\n' "$lang" > /etc/omve/language
   fi
-  ok "Idioma de los correos y tarjetas de SpyTower: $lang"
+  ok "Language of the e-mails and SpyTower cards: $lang"
 }
 
 # @description Where SpyTower keeps its event history (/etc/omve/events.conf, read by
@@ -29,29 +29,29 @@ write_events_conf() {
     printf '%s\n' "$want" > /etc/omve/events.conf
   fi
   if [[ -n "$dir" ]]; then
-    ok "Eventos de SpyTower: en $dir, se guardan $(cfg '.events.keep_months' 12) meses"
+    ok "SpyTower events: in $dir, kept $(cfg '.events.keep_months' 12) months"
   else
-    warn "Sin dataset 'use: events': los eventos de SpyTower se guardan en el disco de sistema (poco espacio)"
+    warn "No 'use: events' dataset: SpyTower events are kept on the system disk (little space)"
   fi
 }
 
 # @description Build the plugin package from the repo and install it if its version is new.
 setup_dashboard() {
-  title "Bloque 7: panel SpyTower"
+  title "Block 7: SpyTower dashboard"
   write_language
   write_events_conf
   local src="$OMVE_DIR/plugin/openmediavault-omve" ver cur deb
-  [[ -f "$src/DEBIAN/control" ]] || { warn "No está la carpeta plugin/ en $OMVE_DIR: se omite el panel"; return 0; }
+  [[ -f "$src/DEBIAN/control" ]] || { warn "No plugin/ folder in $OMVE_DIR: the dashboard is skipped"; return 0; }
   ver=$(sed -n 's/^Version: //p' "$src/DEBIAN/control")
   cur=$(dpkg-query -W -f='${Version}' openmediavault-omve 2>/dev/null || true)
   if [[ "$cur" == "$ver" ]]; then
-    ok "Panel SpyTower $ver ya instalado"
+    ok "SpyTower $ver already installed"
     return 0
   fi
   deb="$(mktemp -d)/openmediavault-omve_${ver}_all.deb"
   run dpkg-deb --root-owner-group -Zxz --build "$src" "$deb"
   apt_install "$deb"
   rm -rf "$(dirname "$deb")"
-  ok "Panel SpyTower $ver instalado: http://$(hostname -I | awk '{print $1}')/spytower/"
-  info "Avisos por correo: actívalos en OMV, Sistema → Notificación."
+  ok "SpyTower $ver installed: http://$(hostname -I | awk '{print $1}')/spytower/"
+  info "E-mail alerts: turn them on in OMV, System → Notification."
 }

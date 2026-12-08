@@ -88,9 +88,17 @@ function showApp() {
 }
 
 // The same login as OMV's web UI (and its lockout after 3 failures). Admins only.
+// The eye next to the password: show what was typed, or hide it again.
+function showPassword(on) {
+  $("pass").type = on ? "text" : "password";
+  $("pwshow").setAttribute("aria-pressed", String(on));
+  $("pwshow").title = t(on ? "hide_password" : "show_password");
+}
+$("pwshow").addEventListener("click", () => { showPassword($("pass").type === "password"); $("pass").focus(); });
+
 $("login").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const btn = $("login").querySelector("button");
+  const btn = $("login").querySelector("button[type=submit]");
   btn.disabled = true;
   try {
     const r = await rpc("Session", "login", { username: $("user").value, password: $("pass").value });
@@ -102,6 +110,7 @@ $("login").addEventListener("submit", async (ev) => {
     }
     rememberOmvSession(r);
     $("pass").value = "";
+    showPassword(false);
     showApp();
     refresh();
   } catch (_) {
@@ -162,9 +171,9 @@ const yesno = (v) => el("span", v ? "yes" : "no", v ? "✓" : "—");
 
 // Versions, uptime and the overall state go to the header; updates and a pending reboot are
 // already issues (with a link), so they are tiles only on OMV's dashboard; the rest become tiles.
-const HEADER_ONLY = ["state", "omv", "kernel", "uptime", "updates", "reboot"];
+const HEADER_ONLY = ["state", "omv", "omve", "kernel", "uptime", "updates", "reboot"];
 function renderServer(tiles) {
-  $("meta").textContent = ["omv", "kernel"].map((id) => tiles.find((x) => x.id === id))
+  $("meta").textContent = ["omv", "omve", "kernel"].map((id) => tiles.find((x) => x.id === id))
     .filter(Boolean).map((x) => `${x.label} ${x.value}`).join(" · ");
   const up = tiles.find((x) => x.id === "uptime");
   $("uptime").textContent = up ? `⏻ ${up.value}` : "";
@@ -246,7 +255,6 @@ function renderStorage(list) {
 // the problem goes away; red ones stay. Hidden ones can be shown again.
 // System disk and its mirror (Block 8): two boxes (model · size, SN, /dev, state), the arrow
 // "copy to", then how often, the last good copy, what changed and the check.
-const everyText = (e) => String(e).replace(/^(\d+)m$/, "$1 min").replace(/^(\d+)h$/, "$1 h");
 function agoText(secs) {
   const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600), m = Math.floor((secs % 3600) / 60);
   return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
@@ -264,46 +272,22 @@ function diskBox(role, d, state, level, missing) {
 function renderSystem(sd, now) {
   $("syscard").hidden = !sd || !sd.main;
   if (!sd || !sd.main) return;
-  const m = sd.mirror;
-  const stale = m && m.present && sd.lastOk && sd.state !== "syncing" && now - sd.lastOk > 3 * sd.everySecs;
-  const failed = m && m.present && (["failed", "not_prepared"].includes(sd.state) || stale);
-  let pillKey = "sd_in_mirror", pillLevel = "ok";
-  if (!m) [pillKey, pillLevel] = ["sd_no_mirror", sd.warn ? "warn" : "none"];
-  else if (sd.state === "booted_from_mirror") [pillKey, pillLevel] = ["sd_booted", "bad"];
-  else if (!m.present) [pillKey, pillLevel] = ["sd_mirror_off", "warn"];
-  else if (failed) [pillKey, pillLevel] = ["sd_fail", "bad"];
-  else if (sd.state === "syncing") [pillKey, pillLevel] = ["sd_syncing", "none"];
-  else if (sd.state !== "ok") [pillKey, pillLevel] = ["sd_check_pending", "none"];
-  $("sdstate").className = "pill " + pillLevel;
-  $("sdstate").textContent = t(pillKey);
-
-  const boxes = [];
-  if (sd.state === "booted_from_mirror") {
-    boxes.push(diskBox(t("sd_running_mirror"), m, t("sd_connected"), "ok"));
-  } else {
-    boxes.push(diskBox(t("sd_main"), sd.main, t("sd_connected"), "ok"));
-    const arrow = el("div", "arrow");
-    arrow.append(el("b", null, "⇉"), t("sd_copy_to"));
-    if (!m) boxes.push(el("div", "dk miss none", t("sd_none_text")));
-    else if (!m.present) boxes.push(arrow, diskBox(t("sd_mirror_wait"), m, t("sd_not_connected"), "warn", true));
-    else if (failed) boxes.push(arrow, diskBox(t("sd_mirror_bad"), m, t("sd_error"), "bad"));
-    else boxes.push(arrow, diskBox(t("sd_mirror_ready"), m, t("sd_connected"), "ok"));
-  }
-  $("sysdisk").className = "sysdisk" + (boxes.length === 1 ? " single" : boxes.length === 2 ? " pair" : "");
-  $("sysdisk").replaceChildren(...boxes);
+  const i = sd.image || { state: "none" };
+  const LEVEL = { ok: "ok", running: "none", failed: "bad", stale: "bad", pending: "none", none: "warn" };
+  $("sdstate").className = "pill " + (LEVEL[i.state] || "none");
+  $("sdstate").textContent = t("sd_img_" + (LEVEL[i.state] ? i.state : "none"));
+  $("sysdisk").className = "sysdisk single";
+  $("sysdisk").replaceChildren(diskBox(t("sd_main"), sd.main, t("sd_connected"), "ok"));
 
   const facts = [];
   const fact = (label, value, cls) => { const s = el("span", null, label + " "); s.append(el("b", cls, value)); facts.push(s); };
-  if (m && sd.state !== "booted_from_mirror") {
-    fact(t("sd_f_every"), t("sd_every_val", { e: everyText(sd.every) }));
-    const when = sd.lastOk
-      ? `${now - sd.lastOk < 86400 ? hhmm(sd.lastOk) : dayHour(sd.lastOk)} (${t("sd_ago", { t: agoText(now - sd.lastOk) })})`
-      : t("sd_never");
-    fact(t(failed ? "sd_f_last_ok" : "sd_f_last"), when);
-    if (sd.changed && !failed) fact(t("sd_f_changed"), sd.changed);
-    if (sd.check === "ok" && !failed) fact(t("sd_f_check"), t("sd_check_ok"));
-    else if (failed || sd.check === "failed") fact(t("sd_f_check"), t("sd_check_failed"), "t-bad");
-    else fact(t("sd_f_check"), t("sd_check_pending"));
+  const day = (ts) => new Date(ts * 1000).toLocaleString(LANG, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const when = (ts) => `${day(ts)} (${t(ts > now ? "sd_in" : "sd_ago", { t: agoText(Math.abs(now - ts)) })})`;
+  if (i.state !== "none") {
+    fact(t("sd_f_image"), t("sd_image_val", { share: i.share }));
+    fact(t("sd_f_last"), i.last ? when(i.last) : t("sd_never"), i.state === "stale" ? "t-bad" : null);
+    if (i.count) fact(t("sd_f_kept"), t("sd_kept_val", { n: i.count, k: i.keep }));
+    if (i.next && (i.state === "pending" || !i.last)) fact(t("sd_f_next"), when(i.next));
   }
   $("sdfacts").replaceChildren(...facts);
   $("sdfacts").hidden = facts.length === 0;
@@ -407,15 +391,15 @@ function thead(cols) {
   return h;
 }
 
-// One card per pool: state, space, last scrub, ZFS message if any, and its disks by group.
+// One card per pool (group "ZFS"): name + state, ZFS message if any, its disks by group, and
+// the protection line at the end (last scrub or resilver), like the array card.
 const openZfs = new Set();   // pools whose original ZFS message the user opened
 function renderPools(pools) {
-  if (!pools.length) { $("pools").replaceChildren(el("p", "empty", t("no_pools"))); return; }
+  $("g-zfs").hidden = !pools.length;
   $("pools").replaceChildren(...pools.map((p) => {
     const card = el("section", "card");
     const h = el("h2", null, p.name + " ");
-    h.append(el("span", "pill " + (ZPILL[p.state] || "none"), p.stateText),
-      el("span", "count" + (p.scanLevel === "warn" ? " t-warn" : ""), p.scan));
+    h.append(el("span", "pill " + (ZPILL[p.state] || "none"), p.stateText), omvLink("/storage/zfs/pools", t("open_omv")));
     card.append(h);
     if (p.dataErrors > 0) {
       const head = el("div", "pool-head");
@@ -453,12 +437,16 @@ function renderPools(pools) {
     }
     table.append(body);
     card.append(table);
+    const facts = el("div", "facts");
+    facts.append(el("b", p.scanLevel === "warn" ? "t-warn" : null, p.scan));
+    card.append(facts);
     return card;
   }));
 }
 
 // Disks outside the pools (system USB, unused disks).
 function renderOthers(list) {
+  $("g-others").hidden = !list.length;
   $("oempty").hidden = list.length > 0;
   $("others").replaceChildren(...list.map((d) => {
     const tr = el("tr");
@@ -466,6 +454,80 @@ function renderOthers(list) {
       td(t("th_hours"), num(d.hours), "num"), notesCell(d));
     return tr;
   }));
+}
+
+function omvLink(url, text) {
+  const a = el("a", "goto", text);
+  a.href = "/#" + url; a.target = "omv";
+  return a;
+}
+// The array tier (group "Arrays", one card): name + state, each disk with its role, space and
+// SMART, then the protection line (parity sync, last comparison, weekly scrub, errors).
+function renderBulk(b) {
+  $("g-array").hidden = !b;
+  if (!b) return;
+  const card = el("section", "card");
+  const lvl = ["bad", "warn"].find((l) => b.sync.level === l || b.scrub.level === l || (l === "bad" && (b.errors > 0 || b.sync.result === "failed"
+    || b.disks.some((d) => !d.mounted)))) || (b.sync.result === "held" ? "warn" : "ok");
+  const h = el("h2", null, b.name + " ");
+  h.title = b.mountpoint;
+  h.append(el("span", "pill " + lvl, t("s_" + lvl)), omvLink("/services/snapraid", t("open_snapraid")));
+  card.append(h);
+  const table = el("table", "table disks");
+  table.append(thead([[t("th_disk")], [t("th_role")], [t("th_space"), "num"], ["SMART"], [t("th_temp"), "num"],
+    [t("th_sectors"), "num"], [t("th_hours"), "num"], [t("th_notes")]]));
+  const body = el("tbody");
+  for (const r of b.disks) {
+    const tr = el("tr");
+    const space = !r.present ? el("span", "pill bad", t("bulk_missing")) : !r.mounted ? el("span", "pill bad", t("bulk_unmounted"))
+      : r.size ? el("span", r.pct >= 90 ? "t-bad" : r.pct >= 80 ? "t-warn" : null, `${r.used} / ${r.size} (${r.pct} %)`) : "—";
+    tr.append(diskNameCell(`${r.label} · ${r.name}`, r.disk, false), td(t("th_role"), t("role_" + r.role)),
+      td(t("th_space"), space, "num"), smartCell(r.disk), tempCell(r.disk), sectorsCell(r.disk),
+      td(t("th_hours"), num(r.disk && r.disk.hours), "num"), notesCell(r.disk));
+    body.append(tr);
+  }
+  table.append(body);
+  card.append(table);
+  const facts = el("div", "facts");
+  const fact = (label, value, cls) => { const s = el("span", null, label + " "); s.append(el("b", cls, value)); facts.append(s); };
+  const cls = (l) => (l === "bad" ? "t-bad" : l === "warn" ? "t-warn" : null);
+  fact(t("f_parity"), b.sync.text, b.sync.result === "failed" ? "t-bad" : b.sync.result === "held" ? "t-warn" : cls(b.sync.level));
+  if (b.changes) fact(t("f_changes"), b.changes);
+  fact(t("f_scrub"), b.scrub.text, cls(b.scrub.level));
+  if (b.errors > 0) fact(t("f_errors"), String(b.errors), "t-bad");
+  card.append(facts);
+  $("bulk").replaceChildren(card);
+}
+
+// The nightly backups (one card in Resumen, after the system disk): last good copy, what is kept, the database dumps, the check.
+function renderBackup(b) {
+  $("backup").hidden = !b;
+  if (!b) return;
+  const card = el("section", "card");
+  const h = el("h2", null, t("backup_title") + " ");
+  h.append(el("span", "pill " + (b.level === "none" ? "none" : b.level), b.running ? t("bk_running") : t("s_" + (b.level === "none" ? "ok" : b.level))),
+    el("span", "count", b.text), omvLink("/services/borgbackup/repos", t("open_borg")));
+  card.append(h);
+  const facts = el("div", "facts");
+  const fact = (label, value, cls) => { const s = el("span", null, label + " "); s.append(el("b", cls, value)); facts.append(s); };
+  if (b.result === "failed") fact(t("f_error"), b.error, "t-bad");
+  if (b.warning) fact(t("f_warning"), b.warning, "t-warn");
+  fact(t("f_archives"), String(b.archives));
+  fact(t("f_repo"), b.repo);
+  fact(t("f_data"), b.data);
+  if (b.dumps.length) {
+    const s = el("span", null, t("f_dumps") + " ");
+    b.dumps.forEach((d, i) => {
+      if (i) s.append(", ");
+      const x = el("b", d.ok ? null : "t-bad", d.name + (d.ok ? " ✓" : " ✗"));
+      if (!d.ok) x.title = d.error;
+      s.append(x);
+    });
+    facts.append(s);
+  }
+  fact(t("f_check"), b.check, b.checkLevel === "bad" ? "t-bad" : null);
+  card.append(facts);
+  $("backup").replaceChildren(card);
 }
 
 // ---- History charts (inline SVG) ----------------------------------------------------------------
@@ -576,11 +638,12 @@ document.addEventListener("click", (ev) => {
 const KINDS = ["security", "containers", "system", "versions", "disks"];
 const GROUPED = ["ssh_fail", "ssh_login", "web_fail", "web_login", "smb_fail", "sudo_fail"];
 const FAILS = ["ct_restarted", "ct_died", "ct_oom", "ct_restart_crit", "ct_restart_crit_fail"];
-const SYS_BAD = ["unclean", "vm_crash", "unit_failed", "mirror_bad", "ct_restart_crit_fail"];
+const SYS_BAD = ["unclean", "vm_crash", "unit_failed", "ct_restart_crit_fail"];
 // Where "Ver en OMV" goes for each source (OMV routes).
 const SRC_URL = { journal: "/diagnostics/system-logs/logs", docker: "/services/compose/containers",
   libvirt: "/services/kvm/vm", apt: "/system/updatemgmt/updates", zfs: "/storage/zfs/pools" };
 let evData = null, evAt = 0, evDays = 7, evKind = "all", lastContainers = [];
+let hasDocker = true;   // false when Docker is not installed (docker.enabled: false): no containers anywhere
 
 // Text with a singular form: key_1 when n is 1 and that key exists.
 const tn = (key, n, vars) => t(n === 1 && TEXT[key + "_1"] !== undefined ? key + "_1" : key, { n, ...vars });
@@ -599,7 +662,7 @@ function mergeBursts(list) {
   const out = [], open = new Map();
   for (const e of [...list].sort((a, b) => a.ts - b.ts)) {
     if (!GROUPED.includes(e.type)) { out.push(e); continue; }
-    const key = `${e.type}|${e.v.user}|${e.v.ip}`;
+    const key = `${e.type}|${e.v.user}|${e.v.ip}|${e.acked}`;   // never across a "reviewed" mark
     const g = open.get(key);
     const end = g ? (g.v.last || g.ts) : 0;
     if (g && e.ts - end <= 600) {
@@ -642,7 +705,6 @@ function evText(e) {
     if (v.exit !== undefined) d.push(t("ev_d_code", { code: v.exit }));
   }
   if (e.type === "boot" && v.kernel) d.push(`kernel ${v.kernel}`);
-  if (e.type === "mirror_bad" && v.error) d.push(v.error);
   return [main, d.join(" · ")];
 }
 
@@ -658,7 +720,8 @@ function causeText(e) {
 function renderEvents() {
   if (!evData) return;
   const now = evData.time;
-  const all = mergeBursts(evData.events || []);
+  const acks = evData.acks || {};
+  const all = mergeBursts((evData.events || []).map((e) => ({ ...e, acked: evEnd(e) <= (acks[e.kind] || 0) })));
   const inPeriod = all.filter((e) => e.ts >= now - evDays * 86400);
   const shown = inPeriod.filter((e) => evKind === "all" || e.kind === evKind);
   const period = t({ 1: "ev_p1", 7: "ev_p7", 30: "ev_p30" }[evDays]);
@@ -679,8 +742,11 @@ function renderEvents() {
     a.append(el("span", "n", n));
     return a;
   };
+  const kinds = KINDS.filter((k) => hasDocker || k !== "containers");
+  if (!kinds.includes(evKind) && evKind !== "all") evKind = "all";
   $("evkinds").replaceChildren(chip("all", inPeriod.length),
-    ...KINDS.map((k) => chip(k, inPeriod.filter((e) => e.kind === k).length)));
+    ...kinds.map((k) => chip(k, inPeriod.filter((e) => e.kind === k).length)));
+  $("evstabcard").hidden = !hasDocker;
   document.querySelectorAll("#evperiod a").forEach((a) => a.classList.toggle("on", Number(a.dataset.days) === evDays));
 
   renderEvTiles(inPeriod, now);
@@ -695,7 +761,7 @@ function renderEvents() {
     const label = dayLabel(e.ts, now);
     if (label !== day) { day = label; rows.push(el("div", "day", label)); }
     const [main, detail] = evText(e);
-    const row = el("div", "ev");
+    const row = el("div", e.acked ? "ev acked" : "ev");
     const text = el("div", "text");
     text.append(el("span", "main", main));
     if (detail) text.append(el("span", "detail", " · " + detail));
@@ -706,14 +772,43 @@ function renderEvents() {
       a.href = "/#" + url; a.target = "omv";
       row.append(a);
     } else row.append(el("span"));
-    row.title = `${t("ev_source")}: ${e.src}` + (e.raw ? `\n${e.raw}` : "");
+    row.title = (e.acked ? t("ev_acked_row") + "\n" : "") + `${t("ev_source")}: ${e.src}` + (e.raw ? `\n${e.raw}` : "");
     rows.push(row);
   }
   $("evlist").replaceChildren(...rows);
 }
 
-// The 4 summary tiles: security, containers, system, versions (period of the chips).
-function renderEvTiles(list, now) {
+// Time an event (or a merged burst) ends: what a "reviewed up to" mark is compared with.
+const evEnd = (e) => (e.v && e.v.last) || e.ts;
+
+// "Reviewed" controls under a tile (security, containers, system): a button while it counts
+// something, else when it was reviewed in this period with "Deshacer". The mark lives on the server.
+function ackControls(tile, kind, counted, now) {
+  const at = (evData.acks || {})[kind] || 0;
+  const send = async (upTo) => {
+    try { evData.acks = await rpc("Omve", "ackEvents", { kind, upTo }); } catch (e) { showError(e); }
+    renderEvents();
+  };
+  const box = el("div", "ack");
+  if (counted.length) {
+    const b = el("button", null, t("ev_ack"));
+    b.title = t("ev_ack_tip");
+    b.onclick = () => send(Math.max(...counted.map(evEnd)));
+    box.append(b);
+  } else if (at > now - evDays * 86400) {
+    const b = el("button", null, t("ev_ack_undo"));
+    b.onclick = () => send(0);
+    box.append(t("ev_acked", { t: whenText(at, now) }) + " · ", b);
+  } else return;
+  tile.append(box);
+}
+
+// The 4 summary tiles: security, containers, system, versions (period of the chips). The first
+// three count only what came after their "reviewed" mark.
+function renderEvTiles(all, now) {
+  const acks = evData.acks || {};
+  const after = (kind) => all.filter((e) => evEnd(e) > (acks[kind] || 0));
+  let list = after("security");
   const tile = (kind, level, value, sub) => {
     const x = el("div", "tile " + level);
     x.append(el("div", "label", t("ev_k_" + kind)), el("div", "value", value));
@@ -729,7 +824,9 @@ function renderEvTiles(list, now) {
   if (locks) parts.push(tn("ev_tile_locks", locks));
   const sec = tile("security", fails || locks ? (locks ? "bad" : "warn") : "ok",
     fails ? tn("ev_tile_sec_n", fails) : t("ev_tile_sec_0"), parts.join(" · "));
+  ackControls(sec, "security", of(["ssh_fail", "web_fail", "smb_fail", "sudo_fail", "locked"]), now);
 
+  list = after("containers");
   const per = {};
   for (const e of of(FAILS)) per[e.obj] = (per[e.obj] || 0) + (e.type === "ct_restarted" ? (e.v.n || 1) : 1);
   const worst = Object.entries(per).sort((a, b) => b[1] - a[1])[0];
@@ -739,17 +836,20 @@ function renderEvTiles(list, now) {
     const sub = c ? t(c.state === "running" ? "ev_tile_ct_running" : "ev_tile_ct_down") : "";
     ct = tile("containers", "warn", tn("ev_tile_ct_n", worst[1], { name: worst[0] }), sub);
   } else ct = tile("containers", "ok", t("ev_tile_ct_0"), "");
+  ackControls(ct, "containers", of(FAILS), now);
 
+  list = after("system");
   const unclean = of(["unclean"]), bad = of(SYS_BAD);
   let sys;
   if (unclean.length) sys = tile("system", "bad", tn("ev_tile_sys_unclean", unclean.length), whenText(unclean[0].ts, now));
   else if (bad.length) sys = tile("system", "warn", tn("ev_tile_sys_n", bad.length), whenText(bad[0].ts, now));
   else sys = tile("system", "ok", t("ev_tile_sys_0"), "");
+  ackControls(sys, "system", [...unclean, ...bad], now);
 
-  const ver = list.filter((e) => e.kind === "versions");
+  const ver = all.filter((e) => e.kind === "versions");
   const vt = tile("versions", "none", ver.length ? tn("ev_tile_ver_n", ver.length) : t("ev_tile_ver_0"),
     ver.length ? whenText(ver[0].ts, now) : "");
-  $("evtiles").replaceChildren(sec, ct, sys, vt);
+  $("evtiles").replaceChildren(...[sec, hasDocker ? ct : null, sys, vt].filter(Boolean));
 }
 
 // Container stability over 7 days, whatever the chosen period: failures 24 h / 7 d, a bar per
@@ -849,13 +949,19 @@ async function load() {
     renderServer(o.server);
     renderContainers(o.containers);
     lastContainers = o.containers || [];
+    $("vmcard").hidden = !o.virt;
+    $("cols").classList.toggle("single", !o.virt);   // Storage takes the whole width alone
+    hasDocker = o.docker !== false;
+    $("ctcard").hidden = !hasDocker;
     renderVms(o.vms);
     renderStorage(o.storage);
     renderSystem(o.system, o.time);
+    renderBackup(o.backup || null);
     if (view === "overview") loadHistory(false).catch(() => {});
     if (view === "disks") {
       const d = await rpc("Omve", "getDisks", { lang: LANG });
       renderPools(d.pools || []);
+      renderBulk(d.bulk || null);
       renderOthers(d.others || []);
       $("smartfoot").textContent = d.smartAge ? t("smart_foot", { t: d.smartAge }) : t("smart_none");
     }

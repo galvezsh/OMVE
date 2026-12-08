@@ -41,6 +41,7 @@ services:
     labels:
       omve.update: "auto"               # OMVE: updated automatically (ZFS snapshot first)
       omve.critical: "true"           # OMVE dashboard: must always be running
+      omve.backup.db: "postgres"         # OMVE nightly backup: pg_dumpall before the copy
     user: "${PUID_DB}:${PUID_DB}"
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]

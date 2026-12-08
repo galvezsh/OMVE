@@ -13,8 +13,8 @@ OMVE_DEFAULTS_FILE="/etc/default/openmediavault"
 ask_strict() {
   local answer
   have_tty || return 1
-  read -r -p "  $* [s/N] " answer < /dev/tty
-  [[ "$answer" =~ ^[sS] ]]
+  read -r -p "  $* [y/N] " answer < /dev/tty
+  [[ "$answer" =~ ^[yY] ]]
 }
 
 # @description Write OMVE's block of OMV template variables for sshd (kept across OMV upgrades).
@@ -48,7 +48,7 @@ wanted_keys() {
   } | while IFS= read -r line; do
     [[ -z "$line" || "$line" == \#* ]] && continue
     if ssh-keygen -l -f <(printf '%s\n' "$line") >/dev/null 2>&1; then printf '%s\n' "$line"
-    else warn "Clave SSH no válida en el perfil: ${line:0:30}..." >&2; fi
+    else warn "Invalid SSH key in the profile: ${line:0:30}..." >&2; fi
   done
 }
 
@@ -82,10 +82,10 @@ ensure_admin_keys() {
       --argjson k "$(printf '%s\n' "${merged[@]}" | jq -R . | jq -sc .)" \
       '{name, uid, groups, shell, password: "", email: (.email // ""), comment: (.comment // ""),
         disallowusermod: (.disallowusermod // false), sshpubkeys: $k}' <<< "$user_json")"
-    ok "$added clave(s) SSH añadidas a $OMVE_ADMIN_USER"
+    ok "$added SSH key(s) added to $OMVE_ADMIN_USER"
   fi
   OMVE_ADMIN_KEY_COUNT=${#merged[@]}
-  ok "$OMVE_ADMIN_USER tiene $OMVE_ADMIN_KEY_COUNT clave(s) SSH"
+  ok "$OMVE_ADMIN_USER has $OMVE_ADMIN_KEY_COUNT SSH key(s)"
 }
 
 # @description Push OMV's SSH settings (AC7, AC9). $1 = 1 when key login is confirmed.
@@ -109,11 +109,11 @@ sshd_value() {
 
 # @description All SSH steps with the anti-lockout check (AC6–AC10).
 setup_ssh() {
-  title "Bloque 2: SSH"
+  title "Block 2: SSH"
   if pkg_installed libpam-google-authenticator; then
-    warn "libpam-google-authenticator está instalado: OMVE no lo usa (revisa /etc/pam.d/sshd)"
+    warn "libpam-google-authenticator is installed: OMVE does not use it (check /etc/pam.d/sshd)"
   else
-    ok "Sin TOTP en SSH (pam_google_authenticator no instalado)"
+    ok "No TOTP on SSH (pam_google_authenticator not installed)"
   fi
   ensure_sshd_defaults
   ensure_admin_keys
@@ -123,23 +123,23 @@ setup_ssh() {
   if (( ! confirmed )); then
     apply_ssh_settings 0
     if (( OMVE_ADMIN_KEY_COUNT == 0 )); then
-      warn "No hay claves SSH para $OMVE_ADMIN_USER: la contraseña sigue activa."
-      info "Añádelas en tu perfil (admin.ssh_keys o keys/*.pub) o en la web de OMV, y vuelve a ejecutar."
+      warn "No SSH keys for $OMVE_ADMIN_USER: passwords stay on."
+      info "Add them to your profile (admin.ssh_keys or keys/*.pub) or in the OMV web UI, and run again."
     else
-      info "Prueba ahora, desde otra terminal y sin cerrar esta:"
+      info "Try now, from another terminal and without closing this one:"
       info "  ssh $OMVE_ADMIN_USER@$(hostname -I | awk '{print $1}')"
-      info "Debe entrar SIN pedir contraseña de SSH."
-      if (( OMVE_CONFIRM_SSH_KEYS )) || ask_strict "¿Has entrado con la clave?"; then
+      info "It must log in WITHOUT asking for an SSH password."
+      if (( OMVE_CONFIRM_SSH_KEYS )) || ask_strict "Did you log in with the key?"; then
         state_set SSH_KEYS_CONFIRMED 1
         confirmed=1
       else
-        warn "Sin confirmar: la contraseña de SSH sigue activa. Vuelve a ejecutar tras probarlo."
+        warn "Not confirmed: SSH passwords stay on. Run again after trying it."
       fi
     fi
   fi
   (( confirmed )) && apply_ssh_settings 1
 
-  ok "Root por SSH: $(sshd_value permitrootlogin) · grupos permitidos: $(sshd_value allowgroups)"
-  ok "Contraseña: $(sshd_value passwordauthentication) · métodos: $(sshd_value authenticationmethods)"
-  ok "X11: $(sshd_value x11forwarding) · reenvío TCP: $(sshd_value allowtcpforwarding) · intentos: $(sshd_value maxauthtries)"
+  ok "Root over SSH: $(sshd_value permitrootlogin) · allowed groups: $(sshd_value allowgroups)"
+  ok "Password: $(sshd_value passwordauthentication) · methods: $(sshd_value authenticationmethods)"
+  ok "X11: $(sshd_value x11forwarding) · TCP forwarding: $(sshd_value allowtcpforwarding) · tries: $(sshd_value maxauthtries)"
 }

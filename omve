@@ -6,12 +6,12 @@ export LC_ALL=C.UTF-8     # tools' output (virsh, sshd, zpool...) is parsed: nev
 umask 022
 
 OMVE_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-OMVE_VERSION="0.12.0"
+OMVE_VERSION="0.18.0"
 OMVE_REBOOT=0
 OMVE_REBOOT_ADVISED=0
 OMVE_PROFILE_ARG=""
 
-for f in common config preflight kernel zfs packages memory sysdisk identity ssh banner storage docker virt health dashboard mirror; do
+for f in common config preflight kernel zfs packages memory sysdisk identity ssh banner storage array docker virt health dashboard backup; do
   # shellcheck disable=SC1090
   . "$OMVE_DIR/lib/$f.sh"
 done
@@ -19,41 +19,42 @@ done
 # @description Show the command help.
 usage() {
   cat <<EOF
-OMVE $OMVE_VERSION — prepara un OpenMediaVault 8 recién instalado.
+OMVE $OMVE_VERSION — sets up a freshly installed OpenMediaVault 8.
 
-Uso: omve <orden> [opciones]
+Usage: omve <command> [options]
 
-Órdenes:
-  install     Ejecuta la siguiente fase pendiente (se puede repetir sin riesgo).
-  status      Muestra las comprobaciones y el estado sin cambiar nada.
-  storage     Solo el bloque 3 (pools, datasets, carpetas compartidas, Samba) según el perfil.
-  health      Solo el bloque 6 (SMART, scrubs, snapshots, parada de discos, copia del disco de sistema).
-  system-mirror
-              Solo el bloque 8: prepara el disco espejo del perfil y lo mantiene copiado.
+Commands:
+  install     Runs the next pending stage (safe to run again).
+  status      Shows the checks and the state without changing anything.
+  storage     Only block 3 (pools, datasets, shared folders, Samba) as the profile says.
+  health      Only block 6 (SMART, scrubs, snapshots, disk standby, system disk image).
+  backup      Only block 9: encrypted backups of the fast pool and the nightly job
+              (database dumps, backup, parity sync and scrub).
 
-Opciones:
-  --reboot    Reinicia solo cuando haga falta, sin preguntar.
-  --dry-run   Bloques 3 y 8 (storage, system-mirror): enseña lo que haría sin cambiar nada.
-  --profile PERFIL
-              Tu perfil: un archivo .yaml (o la carpeta que contiene perfil.yaml).
-              Se recuerda para las fases siguientes.
-  --yes       Responde "sí" a todas las preguntas (nunca a la de las claves SSH).
+Options:
+  --reboot    Reboots by itself when needed, without asking.
+  --dry-run   Block 3 (storage): shows what it would do without changing anything.
+  --now       With backup: also runs the nightly job now and shows the result.
+  --profile PROFILE
+              Your profile: a .yaml file (or the folder holding perfil.yaml or profile.yaml).
+              Remembered for the next stages.
+  --yes       Answers "yes" to every question (never to the SSH key one).
   --confirm-ssh-keys
-              Confirma que ya entras por SSH con clave: desactiva la contraseña.
-  -h, --help  Esta ayuda.
+              Confirms you already log in over SSH with a key: turns off passwords.
+  -h, --help  This help.
 
-Antes de OMVE: instala OMV 8 desde la ISO. OMVE hace el resto (actualizar, omv-extras, kernel...).
+Before OMVE: install OMV 8 from the ISO. OMVE does the rest (updates, omv-extras, kernel...).
 EOF
 }
 
 # @description Reboot now if allowed by --reboot or by the user.
 # @arg $1 string Reason shown before the question.
 maybe_reboot() {
-  if (( OMVE_REBOOT )) || ask "$1 ¿Reiniciar ahora?"; then
+  if (( OMVE_REBOOT )) || ask "$1 Reboot now?"; then
     log "REBOOT"
     systemctl reboot
   else
-    info "Reinicia cuando puedas y vuelve a ejecutar: $OMVE_DIR/omve install"
+    info "Reboot when you can and run again: $OMVE_DIR/omve install"
   fi
 }
 
@@ -71,11 +72,11 @@ stage2() {
   setup_zram
   system_disk_care
   state_set STAGE2_DONE 1
-  title "Bloque 1 terminado: sistema base"
-  ok "Kernel $(uname -r), ZFS $(cat /sys/module/zfs/version), memoria y disco de sistema listos"
+  title "Block 1 done: base system"
+  ok "Kernel $(uname -r), ZFS $(cat /sys/module/zfs/version), memory and system disk ready"
   run_blocks
   if (( OMVE_REBOOT_ADVISED )); then
-    maybe_reboot "Hace falta un reinicio para activar writecache."
+    maybe_reboot "A reboot is needed to turn on writecache."
   fi
 }
 
@@ -83,38 +84,39 @@ stage2() {
 run_blocks() {
   setup_identity; setup_ssh; setup_banner
   state_set BLOCK2_DONE 1
-  title "Bloque 2 terminado: identidad y acceso"
+  title "Block 2 done: identity and access"
   if [[ "$(state_get SSH_KEYS_CONFIRMED)" != "1" ]]; then
-    warn "SSH aún acepta contraseña: confírmalo cuando entres con clave (--confirm-ssh-keys)."
+    warn "SSH still accepts passwords: confirm once you log in with a key (--confirm-ssh-keys)."
   fi
 
   setup_storage
   state_set BLOCK3_DONE 1
-  title "Bloque 3 terminado: almacenamiento"
+  title "Block 3 done: storage"
 
   if block_enabled docker; then
     setup_docker; state_set BLOCK4_DONE 1
-    title "Bloque 4 terminado: Docker"
-    info "Crea tus contenedores en la web: Servicios → Compose → Archivos (plantillas en stacks/)."
+    title "Block 4 done: Docker"
+    info "Create your containers in the web UI: Services → Compose → Files (templates in stacks/)."
   fi
   if block_enabled virtualization; then
     setup_virtualization; state_set BLOCK5_DONE 1
-    title "Bloque 5 terminado: virtualización"
+    title "Block 5 done: virtualization"
   fi
   setup_health; state_set BLOCK6_DONE 1
-  title "Bloque 6 terminado: salud y copias"
+  title "Block 6 done: health and system image"
   if block_enabled dashboard; then
     setup_dashboard; state_set BLOCK7_DONE 1
-    title "Bloque 7 terminado: panel SpyTower"
+    title "Block 7 done: SpyTower dashboard"
   fi
-  setup_system_mirror; state_set BLOCK8_DONE 1
-  title "Bloque 8 terminado: espejo del disco de sistema"
+  setup_backup; state_set BLOCK9_DONE 1
+  title "Block 9 done: backups and nightly job"
 }
 
-# @description Common start of every changing command: root, private log, one run at a time.
+# @description Common start of every changing command: root, private log, one run at a time,
+#   and /etc/omve/version.
 # @arg $1 string Command name (for the log).
 start_run() {
-  (( EUID == 0 )) || die "Hay que ejecutarlo como root (sudo $0 $1)"
+  (( EUID == 0 )) || die "Must run as root (sudo $0 $1)"
   log_init
   single_instance
   log "==== omve $OMVE_VERSION $1 ===="
@@ -122,13 +124,15 @@ start_run() {
   printf 'MESSAGE=omve %s %s\nSYSLOG_IDENTIFIER=omve\nOMVE_EVENT=omve_run\nOMVE_OBJ=omve\nOMVE_V=%s\n' \
     "$OMVE_VERSION" "$1" "$(jq -nc --arg c "$1" --arg v "$OMVE_VERSION" '{cmd: $c, version: $v}')" \
     | logger --journald 2>/dev/null || true
+  # The version that last configured this server (SSH banner and SpyTower show it).
+  (( OMVE_DRY_RUN )) || write_if_changed /etc/omve/version "$OMVE_VERSION" || true
 }
 
 # @description storage: run only Block 3 (pools, datasets, shares) — needs Blocks 1–2.
 cmd_storage() {
   start_run storage
   load_configuration remember
-  [[ "$(state_get BLOCK2_DONE)" == "1" ]] || die "Primero termina los bloques 1 y 2 (omve install)"
+  [[ "$(state_get BLOCK2_DONE)" == "1" ]] || die "Finish blocks 1 and 2 first (omve install)"
   setup_storage
   (( OMVE_DRY_RUN )) || state_set BLOCK3_DONE 1
 }
@@ -137,18 +141,25 @@ cmd_storage() {
 cmd_health() {
   start_run health
   load_configuration remember
-  [[ "$(state_get BLOCK3_DONE)" == "1" ]] || die "Primero termina el bloque 3 (almacenamiento)"
+  [[ "$(state_get BLOCK3_DONE)" == "1" ]] || die "Finish block 3 (storage) first"
   setup_health
   state_set BLOCK6_DONE 1
 }
 
-# @description system-mirror: run only Block 8 (needs Block 1 done).
-cmd_system_mirror() {
-  start_run system-mirror
+# @description backup: run only Block 9 (needs Block 3); --now also runs the nightly job at once.
+cmd_backup() {
+  start_run backup
   load_configuration remember
-  [[ "$(state_get STAGE2_DONE)" == "1" ]] || die "Primero termina el bloque 1 (omve install)"
-  setup_system_mirror
-  (( OMVE_DRY_RUN )) || state_set BLOCK8_DONE 1
+  [[ "$(state_get BLOCK3_DONE)" == "1" ]] || die "Finish block 3 (storage) first"
+  setup_backup
+  (( OMVE_DRY_RUN )) || state_set BLOCK9_DONE 1
+  if (( OMVE_NOW )) && [[ -x "$OMVE_NIGHTLY_BIN" && -f "$OMVE_NIGHTLY_CONF" ]]; then
+    title "Nightly job now"
+    local t0; t0=$(date +%s)
+    systemctl start omve-nightly.service || warn "The nightly job ended with an error (journalctl -u omve-nightly)"
+    journalctl -u omve-nightly --since "@$t0" -o cat --no-pager | sed 's/^/          /'
+    info "Result: $("$OMVE_NIGHTLY_BIN" status | jq -c '{backup: .backup.result, archives: .backup.archives, parity: .parity.result}')"
+  fi
 }
 
 # @description Load the configuration: --profile, else the profile remembered from a previous run.
@@ -158,13 +169,13 @@ load_configuration() {
   local dir="$OMVE_PROFILE_ARG"
   if [[ -z "$dir" ]]; then
     dir=$(state_get PROFILE)
-    [[ -z "$dir" || -e "$dir" ]] || die "El perfil recordado ya no existe ($dir): indícalo con --profile"
+    [[ -z "$dir" || -e "$dir" ]] || die "The remembered profile no longer exists ($dir): give it with --profile"
   fi
   config_load "$dir"
   if [[ "${1:-}" == "remember" && -n "$OMVE_PROFILE_DIR" ]] && (( EUID == 0 )); then
     state_set PROFILE "$OMVE_PROFILE_FILE"
   fi
-  if [[ -n "$OMVE_PROFILE_DIR" ]]; then info "Perfil: $OMVE_PROFILE_FILE"; fi
+  if [[ -n "$OMVE_PROFILE_DIR" ]]; then info "Profile: $OMVE_PROFILE_FILE"; fi
 }
 
 # @description install: run the next pending stage.
@@ -172,15 +183,16 @@ cmd_install() {
   if (( EUID == 0 )); then start_run install; fi    # else preflight explains it, changing nothing
   load_configuration remember
   preflight
+  apt_lock_timeout
   title "Cambios pendientes de OMV"
   omv_apply
-  ok "Configuración de OMV aplicada (como el botón Aplicar de la web)"
+  ok "OMV configuration applied (like the web UI's Apply button)"
 
   if [[ "$(state_get STAGE1_DONE)" == "1" && "$(state_get STAGE1_BOOT_ID)" == "$(boot_id)" ]] \
      && ! running_pve_kernel; then
-    title "Reinicio pendiente"
-    info "La fase 1 ya está hecha: falta reiniciar con el kernel de Proxmox."
-    maybe_reboot "Reinicio pendiente."
+    title "Reboot pending"
+    info "Stage 1 is done: reboot into the Proxmox kernel."
+    maybe_reboot "Reboot pending."
     return 0
   fi
 
@@ -189,8 +201,8 @@ cmd_install() {
     state_set STAGE1_DONE 1
     state_set STAGE1_BOOT_ID "$(boot_id)"
     if ! running_pve_kernel; then
-      title "Fase 1 terminada"
-      maybe_reboot "Hay que reiniciar para usar el kernel de Proxmox."
+      title "Stage 1 done"
+      maybe_reboot "A reboot is needed to use the Proxmox kernel."
       return 0
     fi
   fi
@@ -200,17 +212,17 @@ cmd_install() {
 # @description status: read-only report.
 cmd_status() {
   load_configuration
-  title "Estado de OMVE"
+  title "OMVE status"
   check_root
   check_os; check_omv; check_omvextras; check_virtualization; check_system_disk
-  if running_pve_kernel; then ok "Kernel de Proxmox en uso: $(uname -r)"; else warn "Kernel en uso: $(uname -r) (no es de Proxmox)"; fi
+  if running_pve_kernel; then ok "Proxmox kernel in use: $(uname -r)"; else warn "Kernel in use: $(uname -r) (not a Proxmox one)"; fi
   if [[ -z "$(debian_kernel_packages)" ]]; then ok "Sin kernels de Debian"; else warn "Kernels de Debian instalados"; fi
   if [[ -r /sys/module/zfs/parameters/zfs_arc_max ]]; then
-    ok "ZFS $(cat /sys/module/zfs/version), ARC máx $(( $(cat /sys/module/zfs/parameters/zfs_arc_max) / 1073741824 )) GiB"
-  else warn "Módulo ZFS no cargado"; fi
-  if [[ -x /usr/local/sbin/omve-mirror ]]; then info "Espejo: $(/usr/local/sbin/omve-mirror status | jq -c '{state, last_ok, check, error}')"; fi
+    ok "ZFS $(cat /sys/module/zfs/version), ARC max $(( $(cat /sys/module/zfs/parameters/zfs_arc_max) / 1073741824 )) GiB"
+  else warn "ZFS module not loaded"; fi
   info "Swap: $(swapon --show=NAME,SIZE,PRIO --noheadings | tr -s ' ' | paste -sd ';' -)"
-  info "Fases: 1=$(state_get STAGE1_DONE) 2=$(state_get STAGE2_DONE) · bloque 2=$(state_get BLOCK2_DONE) · claves SSH confirmadas=$(state_get SSH_KEYS_CONFIRMED) · bloques 3-8=$(for b in 3 4 5 6 7 8; do printf '%s' "$(state_get BLOCK${b}_DONE)"; [[ $b == 8 ]] || printf '·'; done)"
+  info "Stages: 1=$(state_get STAGE1_DONE) 2=$(state_get STAGE2_DONE) · block 2=$(state_get BLOCK2_DONE) · SSH keys confirmed=$(state_get SSH_KEYS_CONFIRMED) · blocks 3-9=$(for b in 3 4 5 6 7 9; do printf '%s' "$(state_get BLOCK${b}_DONE)"; [[ $b == 9 ]] || printf '·'; done)"
+  if [[ -x /usr/local/sbin/omve-nightly ]]; then info "Nightly job: $(/usr/local/sbin/omve-nightly status | jq -c '{backup: .backup.result, last_ok: (.backup.last_ok // 0 | todate), parity: .parity.result}' 2>/dev/null)"; fi
 }
 
 # @description Entry point: parse the command and its options, then run it.
@@ -225,9 +237,10 @@ main() {
       --yes) OMVE_ASSUME_YES=1 ;;
       --confirm-ssh-keys) OMVE_CONFIRM_SSH_KEYS=1 ;;
       --dry-run) OMVE_DRY_RUN=1 ;;
-      --profile) shift; [[ $# -gt 0 ]] || die "--profile necesita el archivo del perfil"; OMVE_PROFILE_ARG="$1" ;;
+      --now) OMVE_NOW=1 ;;
+      --profile) shift; [[ $# -gt 0 ]] || die "--profile needs the profile file"; OMVE_PROFILE_ARG="$1" ;;
       -h|--help) usage; exit 0 ;;
-      *) usage; die "Opción desconocida: $1" ;;
+      *) usage; die "Unknown option: $1" ;;
     esac
     shift
   done
@@ -236,9 +249,9 @@ main() {
     status) cmd_status ;;
     storage) cmd_storage ;;
     health) cmd_health ;;
-    system-mirror) cmd_system_mirror ;;
+    backup) cmd_backup ;;
     -h|--help|"") usage ;;
-    *) usage; die "Orden desconocida: $cmd" ;;
+    *) usage; die "Unknown command: $cmd" ;;
   esac
 }
 

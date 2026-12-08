@@ -1,12 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
 <title>SpyTower</title>
-<defs><linearGradient id="sg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b3557"/><stop offset="1" stop-color="#2b6cb0"/></linearGradient></defs>
-<rect x="2" y="2" width="60" height="60" rx="14" fill="url(#sg)"/>
-<path d="M20 38 L15 58 M44 38 L49 58" stroke="#dfe8f3" stroke-width="4.5" stroke-linecap="round"/>
-<rect x="11" y="34" width="42" height="5" rx="2.5" fill="#f59e0b"/>
-<rect x="13" y="18" width="38" height="17" rx="3" fill="#dfe8f3"/>
-<path d="M16 26.5 C22 19.5 42 19.5 48 26.5 C42 33.5 22 33.5 16 26.5 Z" fill="#0b1726"/>
-<circle cx="32" cy="26.5" r="5" fill="#4aa3e8"/>
-<circle cx="32" cy="26.5" r="2.2" fill="#0b1726"/>
-<path d="M10 19 L32 5 L54 19 Z" fill="#f59e0b"/>
+<defs><clipPath id="c"><circle cx="32" cy="32" r="29"/></clipPath></defs>
+<circle cx="32" cy="32" r="30" fill="#0f2742"/>
+<circle cx="32" cy="32" r="29" fill="#2e6390"/>
+<g clip-path="url(#c)">
+<!-- legs and one cross brace -->
+<path d="M25 38 L19 64 M39 38 L45 64" stroke="#0f2742" stroke-width="4"/>
+<path d="M23.5 45 L41.8 55 M40.5 45 L22.2 55" stroke="#0f2742" stroke-width="2.4"/>
+</g>
+<!-- cabin: glass, frames -->
+<rect x="20" y="23" width="24" height="10" fill="#c9dbea"/>
+<g fill="none" stroke="#ffffff" stroke-width="2.2">
+<rect x="20" y="23" width="24" height="10"/>
+<path d="M28 23 L28 33 M36 23 L36 33"/>
+</g>
+<!-- balcony -->
+<rect x="14" y="36" width="36" height="3.4" fill="#0f2742"/>
+<!-- roof -->
+<path d="M14 23 L32 13 L50 23 Z" fill="#0f2742"/>
 </svg>

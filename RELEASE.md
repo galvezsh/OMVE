@@ -21,7 +21,7 @@ testing, so **do not delete it earlier**.
 - [ ] **E-mail**: with a real address and app password in the test profile, the test e-mail,
       the serious-problem alert and the "resolved" one arrive.
 - [ ] `shellcheck -x -S style omve lib/*.sh` clean (on a machine with shellcheck).
-- [ ] Full test from a clean OMV install with an adapted `profiles/example.yaml`.
+- [ ] Full test from a clean OMV install with a copy of `profiles/profile.yaml`.
 - [ ] `OMVE_VERSION` in `omve` = 1.0.0 and the plugin version up to date.
 - [ ] README: status, requirements and instructions up to date.
 - [ ] Choose a licence (`LICENSE`) if it is published.

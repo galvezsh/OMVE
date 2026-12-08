@@ -6,6 +6,8 @@ OMVE_STATE_FILE="/var/lib/omve/state"
 OMVE_LOG_DIR="/var/log/omve"
 OMVE_LOG_FILE="$OMVE_LOG_DIR/omve.log"
 OMVE_ASSUME_YES=0
+# shellcheck disable=SC2034  # read by omve (cmd_backup --now)
+OMVE_NOW=0
 OMVE_FAILURES=0
 
 if [[ -t 1 ]]; then
@@ -25,7 +27,7 @@ log_init() {
 #   The lock is released by the kernel when this process ends, whatever the reason.
 single_instance() {
   exec 9> /run/omve.lock
-  flock -n 9 || die "Ya hay otro OMVE en marcha. Espera a que termine."
+  flock -n 9 || die "Another OMVE run is in progress. Wait for it to finish."
 }
 
 # @description Write a timestamped line to the log file only.
@@ -43,10 +45,10 @@ title() { printf '\n%s== %s ==%s\n' "$C_HEAD" "$*" "$C_OFF"; log "== $* =="; }
 ok() { printf '  %s[OK]%s    %s\n' "$C_OK" "$C_OFF" "$*"; log "OK $*"; }
 
 # @description Print a warning that does not stop the script.
-warn() { printf '  %s[AVISO]%s %s\n' "$C_WARN" "$C_OFF" "$*"; log "WARN $*"; }
+warn() { printf '  %s[WARN] %s %s\n' "$C_WARN" "$C_OFF" "$*"; log "WARN $*"; }
 
 # @description Print a failed check and count it.
-fail() { printf '  %s[FALLO]%s %s\n' "$C_FAIL" "$C_OFF" "$*"; log "FAIL $*"; OMVE_FAILURES=$((OMVE_FAILURES + 1)); }
+fail() { printf '  %s[FAIL]%s  %s\n' "$C_FAIL" "$C_OFF" "$*"; log "FAIL $*"; OMVE_FAILURES=$((OMVE_FAILURES + 1)); }
 
 # @description Print an informative line.
 # @arg $@ string Message.
@@ -59,9 +61,9 @@ die() { printf '\n%sERROR:%s %s\n' "$C_FAIL" "$C_OFF" "$*" >&2; log "DIE $*"; ex
 run() {
   log "RUN $*"
   if ! "$@" >> "$OMVE_LOG_FILE" 2>&1; then
-    printf '%sFalló:%s %s\n' "$C_FAIL" "$C_OFF" "$*" >&2
+    printf '%sFailed:%s %s\n' "$C_FAIL" "$C_OFF" "$*" >&2
     tail -n 15 "$OMVE_LOG_FILE" >&2
-    die "Revisa el registro completo en $OMVE_LOG_FILE"
+    die "See the full log in $OMVE_LOG_FILE"
   fi
 }
 
@@ -78,8 +80,18 @@ ask() {
   local answer
   (( OMVE_ASSUME_YES )) && return 0
   have_tty || return 1
-  read -r -p "  $* [s/N] " answer < /dev/tty
-  [[ "$answer" =~ ^[sSyY] ]]
+  read -r -p "  $* [y/N] " answer < /dev/tty
+  [[ "$answer" =~ ^[yY] ]]
+}
+
+# @description Write a file only when its content changes.
+# @arg $1 string Path.
+# @arg $2 string Content (a final newline is added).
+# @exitcode 0 Written (changed). 1 Already like that.
+write_if_changed() {
+  [[ "$(cat "$1" 2>/dev/null)" != "$2" ]] || return 1
+  mkdir -p "$(dirname "$1")"
+  printf '%s\n' "$2" > "$1"
 }
 
 # @description Read a value from the state file.
@@ -116,10 +128,10 @@ wait_for_salt() {
   local i
   for i in $(seq 1 60); do
     pgrep -f 'salt-call' >/dev/null || return 0
-    (( i == 1 )) && info "Esperando a que OMV termine otra tarea de configuración (salt)..."
+    (( i == 1 )) && info "Waiting for OMV to finish another configuration task (salt)..."
     sleep 5
   done
-  die "OMV sigue ocupado con otra tarea de salt; vuelve a intentarlo en unos minutos"
+  die "OMV is still busy with another salt task; try again in a few minutes"
 }
 
 # @description Apply an OMV configuration module the OMV way.
@@ -137,15 +149,16 @@ run_secret() {
   local err
   log "RUN (secret) $1 $2 $3 $4 $5"
   if ! err=$("$@" 2>&1 >/dev/null); then
-    printf '%sFalló:%s %s %s %s %s (argumentos y salida ocultos)\n' "$C_FAIL" "$C_OFF" "$1" "$2" "$3" "$4" >&2
+    printf '%sFailed:%s %s %s %s %s (arguments and output hidden)\n' "$C_FAIL" "$C_OFF" "$1" "$2" "$3" "$4" >&2
     log "FAIL (secret) $1 $2 $3 $4 $5: ${#err} bytes of error hidden"
-    die "No se muestra el error porque podría contener contraseñas."
+    die "The error is not shown because it could contain passwords."
   fi
 }
 
 # @description Apply every pending OMV change, like the "Apply" button of the web UI.
 #   Applying a module can install packages whose dpkg trigger restarts the OMV engine in the
-#   middle of the call ("Invalid RPC response"); that case is retried up to 3 times.
+#   middle of the call ("Invalid RPC response"), and a monit reload right before leaves no
+#   /run/monit.sock for a moment (seen after installing omv-extras); both are retried up to 3 times.
 # @exitcode 0 On success; stops the script after 3 failed attempts.
 omv_apply() {
   local i out
@@ -158,12 +171,12 @@ omv_apply() {
       return 0
     fi
     log "$out"
-    grep -q "Invalid RPC response" <<< "$out" || break
-    info "OMV se ha reiniciado mientras aplicaba cambios; reintentando ($i/3)..."
+    grep -q -E "Invalid RPC response|monit\.sock" <<< "$out" || break
+    info "OMV was restarting a service while applying changes; retrying ($i/3)..."
     sleep 10
   done
   printf '%s\n' "$out" | tail -n 5 >&2
-  die "OMV no pudo aplicar los cambios pendientes. Revisa $OMVE_LOG_FILE"
+  die "OMV could not apply the pending changes. See $OMVE_LOG_FILE"
 }
 
 # @description Install packages non-interactively, keeping existing config files.
@@ -177,11 +190,11 @@ apt_install() {
 ensure_packages() {
   local p missing=()
   for p in "$@"; do
-    if pkg_installed "$p"; then ok "$p ya instalado"; else missing+=("$p"); fi
+    if pkg_installed "$p"; then ok "$p already installed"; else missing+=("$p"); fi
   done
   if (( ${#missing[@]} )); then
     info "Instalando: ${missing[*]}"
     apt_install "${missing[@]}"
-    for p in "${missing[@]}"; do ok "$p instalado"; done
+    for p in "${missing[@]}"; do ok "$p installed"; done
   fi
 }

@@ -2,7 +2,7 @@
 """OMVE events: the history behind SpyTower's "Eventos" view (omve-events.timer, every minute).
 
 Each run reads every source from where the last run stopped (journal cursor, last snapshot of
-containers, VMs and the system disk mirror), turns what happened into events, groups bursts
+containers and VMs), turns what happened into events, groups bursts
 (23 failed SSH logins = one event) and appends them in one write per run:
   - to <DIR>/YYYY-MM.jsonl on the `use: events` dataset (/etc/omve/events.conf), older months
     gzip-compressed, months beyond KEEP_MONTHS deleted;
@@ -25,7 +25,6 @@ import time
 CONF = "/etc/omve/events.conf"
 STATE = "/var/lib/omve/events.state.json"
 SPOOL = "/var/lib/omve/events.spool.jsonl"
-MIRROR = "/var/lib/omve/mirror.json"
 LOCK = "/run/omve/events.lock"
 SPOOL_MAX = 4 * 1024 * 1024
 RAW_MAX = 300
@@ -33,7 +32,7 @@ FIRST_RUN_HOURS = 24
 
 # Journal entries worth reading (journalctl matches, OR-ed): the rest is never parsed.
 JOURNAL_IDS = ("sshd-session", "sshd", "sudo", "smbd", "openmediavault-webgui", "omv-engined",
-               "omve-alert", "omve-update", "omve-mirror", "omve")
+               "omve-alert", "omve-update", "omve")
 MID_UNIT_FAILED = "d9b373ed55a64feb8242e02dbe79a49c"
 MID_SHUTDOWN = "98268866d1d54a499c4e98921d93bc40"    # logind: "System is powering down."
 MID_TARGET = "39f53479d3a045ac8e11786248231fbf"      # systemd: "Reached target ..."
@@ -50,7 +49,6 @@ OWN_TYPES = {
 APT_LOG = "/var/log/apt/history.log"
 # Types grouped within one run when type + user + ip are the same (v.n = how many).
 GROUPED = {"ssh_fail", "ssh_login", "web_fail", "web_login", "smb_fail", "sudo_fail"}
-MIRROR_BAD = {"failed", "not_prepared", "booted_from_mirror"}
 DOCKER_ZERO = "0001-01-01T00:00:00Z"
 CLEAN_EXIT = {0, 137, 143}           # exit codes of a normal stop (docker stop / kill)
 
@@ -359,21 +357,6 @@ def diff_vms(old, new, ts):
     return out
 
 
-def diff_mirror(old, new, ts):
-    """Events when the system disk mirror's state changes (mirror.json)."""
-    if not new or new.get("state") == old:
-        return []
-    st = new.get("state") or ""
-    v = {"state": st, "error": (new.get("error") or "")[:200], "serial": new.get("serial") or ""}
-    if st in MIRROR_BAD:
-        return [event(ts, "system", "bad", "mirror_bad", "mirror", v, "omve-mirror", new.get("error") or "")]
-    if st == "missing":
-        return [event(ts, "system", "warn", "mirror_missing", "mirror", v, "omve-mirror", "")]
-    if st == "ok" and old in MIRROR_BAD | {"missing"}:
-        return [event(ts, "system", "info", "mirror_ok", "mirror", v, "omve-mirror", "")]
-    return []
-
-
 # ---------------------------------------------------------------- storage
 
 def month_of(ts):
@@ -627,18 +610,6 @@ def collect_vms(state, now):
     return diff_vms(old, new, now) if old is not None else []
 
 
-def collect_mirror(state, now):
-    """System disk mirror events from omve-mirror's result file."""
-    try:
-        with open(MIRROR, encoding="utf-8") as f:
-            new = json.load(f)
-    except (OSError, ValueError):
-        return []
-    old = state.get("mirror")
-    state["mirror"] = new.get("state")
-    return diff_mirror(old, new, now) if old is not None else []
-
-
 def collect_apt(state, now):
     """Package changes from apt's history.log, from the saved inode + offset (log rotated =
     new inode: read the new file from the start). First run: the whole current file."""
@@ -706,7 +677,7 @@ def main():
     now = int(time.time())
     state = load_state()
     events = []
-    for collect in (collect_boot, collect_journal, collect_containers, collect_vms, collect_mirror,
+    for collect in (collect_boot, collect_journal, collect_containers, collect_vms,
                     collect_apt, collect_pools):
         try:
             events += collect(state, now)

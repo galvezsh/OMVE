@@ -14,16 +14,51 @@ services:
     environment:
       FILEBROWSER_CONFIG: /config/config.yaml
       FILEBROWSER_DATABASE_PATH: /home/filebrowser/data/database.sqlite
+      FILEBROWSER_ADMIN_PASSWORD: ${ADMIN_PASSWORD}   # first start only (user "admin"); unset = random, in `docker logs`
       TZ: ${TZ}
+    configs:                            # settings below, inside this file: one file to paste in OMV
+      - source: filebrowser_config
+        target: /config/config.yaml
     tmpfs:
       - /cache:size=128m,uid=${PUID},gid=${PGID_MEDIA},mode=0700
     volumes:
-      - ./config.yaml:/config/config.yaml:ro
       - ./data:/home/filebrowser/data
       - ${MEDIA}:/srv/media
       - ${DOWNLOADS}:/srv/downloads
     ports:
       - "${WEB_PORT}:80"
+    healthcheck:                        # the web answers (the image ships curl)
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:80/health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     deploy:
       resources:
         limits: {cpus: "0.5", memory: 256M, pids: 64}
+
+# FileBrowser Quantum settings (https://filebrowserquantum.com/en/docs/configuration/).
+# ./data must belong to PUID (the profile's `folders: [data]` on this stack's dataset).
+configs:
+  filebrowser_config:
+    content: |
+      http:
+        port: 80
+        baseURL: "/"
+      server:
+        cacheDir: "/cache"            # tmpfs (see compose): thumbnails, not snapshotted
+        logging:
+          - levels: "info|error|warning"
+        sources:
+          - path: "/srv/media"
+            name: "media"
+          - path: "/srv/downloads"
+            name: "downloads"
+      auth:
+        methods:
+          password:
+            enabled: true
+            minLength: 12
+            signup: false
+          passkey:
+            enabled: false
