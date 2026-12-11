@@ -1,0 +1,20 @@
+fast:
+  pool: flash
+  mountpont: /mnt/fast
+  vdevs:
+    - mirror: [nvme-DISK_N1, nvme-DISK_N2]
+hdd:
+  type: array
+  name: bulk
+  data: [ata-DISK_A1, ata-DISK_A2]
+  parity: [ata-DISK_B1]
+backups:
+  on: hdd
+  disk: ata-DISK_A2
+folders:
+  - path: media
+    subfolders: [movies, series, photos, music]
+    owner: {group: omve-media, mode: "2770", acl: true}
+    share: {name: media, smb: true}
+  - path: downloads
+    owner: {group: omve-media, mode: "2770", acl: true}

@@ -7,7 +7,14 @@
 #   issue is recorded and root (OMV e-mail) is told; if going back fails too, the issue is red and
 #   the e-mail says how to do it by hand;
 # - everything else is only reported (yellow issue on the OMVE dashboard).
+# `omve-update --project NAME` (from `omve apps update NAME`): update that compose project now,
+# whatever its label and the last automatic run, with the same snapshot / wait / roll back path.
 set -uo pipefail
+PROJECT=""
+if [ "${1:-}" = "--project" ]; then
+  PROJECT=${2:-}
+  [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "usage: omve-update [--project NAME]" >&2; exit 2; }
+fi
 STATE=/var/lib/omve/updates.json
 AUTO_DAYS=14
 [ -f /etc/default/omve-update ] && . /etc/default/omve-update
@@ -75,12 +82,17 @@ while IFS='|' read -r name image policy dir svc; do
   # Here-string, not a pipe into grep -q: with pipefail the writer's SIGPIPE would fake an update.
   grep -qF "$rd" <<< "$(docker image inspect "$image" --format '{{range .RepoDigests}}{{.}} {{end}}' 2>/dev/null)" && continue
   available+=("$(jq -nc --arg n "$name" --arg i "$image" --arg p "${policy:-notify}" '{name: $n, image: $i, policy: $p}')")
-  if [ "${policy:-notify}" = "auto" ] && [ -n "$dir" ] && [ -n "$svc" ]; then auto_dirs+=("$dir|$svc"); fi
+  if [ -n "$PROJECT" ]; then
+    [ "$(basename "${dir:-/}")" = "$PROJECT" ] && [ -n "$svc" ] && auto_dirs+=("$dir|$svc")
+  elif [ "${policy:-notify}" = "auto" ] && [ -n "$dir" ] && [ -n "$svc" ]; then auto_dirs+=("$dir|$svc"); fi
 done < <(docker ps -a --format '{{.Names}}' | xargs -r docker inspect --format \
   '{{.Name}}|{{.Config.Image}}|{{index .Config.Labels "omve.update"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.service"}}' | sed 's|^/||')
 
 updated=(); failed=(); ran=0
-if (( ${#auto_dirs[@]} )) && (( now - last_auto >= AUTO_DAYS * 86400 )); then
+if [ -n "$PROJECT" ] && (( ! ${#auto_dirs[@]} )); then
+  echo "$PROJECT: no newer image (or no such project)"; exit 0
+fi
+if (( ${#auto_dirs[@]} )) && { [ -n "$PROJECT" ] || (( now - last_auto >= AUTO_DAYS * 86400 )); }; then
   for dir in $(printf '%s\n' "${auto_dirs[@]}" | cut -d'|' -f1 | sort -u); do
     mapfile -t svcs < <(printf '%s\n' "${auto_dirs[@]}" | awk -F'|' -v d="$dir" '$1 == d {print $2}' | sort -u)
     # Images running now ("<image id> <tag>"), to put them back if the update fails (0.13 AC5).
@@ -117,7 +129,8 @@ if (( ${#auto_dirs[@]} )) && (( now - last_auto >= AUTO_DAYS * 86400 )); then
     logger -t omve-update "actualizado $stack (${bad:+fallo: $bad})"
   done
   docker image prune -f >/dev/null 2>&1
-  last_auto=$now; ran=1
+  [ -n "$PROJECT" ] || last_auto=$now
+  ran=1
 fi
 # Results of the last automatic run stay visible until the next one.
 if (( ! ran )); then
@@ -130,3 +143,8 @@ jq -n --argjson c "$now" --argjson a "$last_auto" --argjson d "$AUTO_DAYS" \
   --argjson up "$(printf '%s\n' "${updated[@]:-}" | jq -sc 'map(select(. != null))')" \
   --argjson fa "$(printf '%s\n' "${failed[@]:-}" | jq -sc 'map(select(. != null))')" \
   '{checked: $c, last_auto: $a, auto_days: $d, available: $av, updated: $up, failed: $fa}' > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+# --project: say how it went (exit 1 when the update failed, rolled back or not).
+if [ -n "$PROJECT" ]; then
+  if (( ${#failed[@]} )); then echo "$PROJECT: update failed: ${failed[*]}"; exit 1; fi
+  echo "$PROJECT: updated"
+fi

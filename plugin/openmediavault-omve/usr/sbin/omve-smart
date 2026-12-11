@@ -50,6 +50,14 @@ record() {
         hours: ($s.power_on_time.hours // null),
         passed: (if $smart then $s.smart_status.passed else null end),   # never `// null`: false would vanish
         realloc: attr(5), pending: attr(197), uncorrectable: attr(198), crc: attr(199),
+        # SSD wear in % used: NVMe log, ATA device statistics, else vendor attributes whose
+        # normalized value is the life left (202 Crucial/Micron, 231 SSD_Life_Left).
+        wear: ($nv.percentage_used // (if ($s.rotation_rate // -1) != 0 then null else
+                 ([($s.ata_device_statistics.pages // [])[] | (.table // [])[]
+                   | select(.name == "Percentage Used Endurance Indicator") | .value][0])
+                 // ([($s.ata_smart_attributes.table // [])[] | select(.id == 202 or .id == 231)
+                   | 100 - .value][0]) end)),
+        unsafe: ($nv.unsafe_shutdowns // attr(174)),
         nvme: (if $nv then {critical_warning: $nv.critical_warning, percentage_used: $nv.percentage_used,
                media_errors: $nv.media_errors, spare: $nv.available_spare,
                spare_threshold: $nv.available_spare_threshold} else null end)
@@ -57,6 +65,7 @@ record() {
       # Baselines: counters that only matter when they grow (old reallocations, old cable errors).
       | .realloc_base = ($prev.realloc_base // .realloc)
       | .crc_base = ($prev.crc_base // .crc)
+      | .unsafe_base = ($prev.unsafe_base // .unsafe)
     end'
 }
 
@@ -65,7 +74,7 @@ while IFS=$'\t' read -r name rota tran size model; do
   case "$name" in zram*|loop*|sr*|ram*) continue ;; esac
   id=$(by_id "$name")
   prev=$(jq -c --arg id "$id" '.disks[$id] // null' <<< "$old")
-  json=$(smartctl -n standby -j -a "/dev/$name" 2>/dev/null)
+  json=$(smartctl -n standby -j -a -l devstat "/dev/$name" 2>/dev/null)
   rc=$?
   jq -e . >/dev/null 2>&1 <<< "$json" || json=null
   rec=$(record "$json" "$rc" "$prev" "$id" "/dev/$name" "${rota:-0}" "$tran" "${size:-null}" "$model") || continue

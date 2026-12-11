@@ -13,7 +13,7 @@ data:
     item:
       content: '{{ name }}'
       tooltip: '{{ state }}{% if health != "none" %} · {{ health }}{% endif %} · {{ since }}'
-      url: '/services/compose/containers'
+      url: '/externalRedirect/%2Fspytower%2F'   # SpyTower page (OMVE has no OMV Compose plugin)
       class: 'omv-cursor-pointer omv-text-center omv-text-nowrap {% if level == "ok" %}omv-background-color-pair-success{% elif level == "warn" %}omv-background-color-pair-warning{% elif level == "bad" %}omv-background-color-pair-error{% endif %}'
       contentClass: "omv-text-truncate"
     emptyMessage: _("No data to display")

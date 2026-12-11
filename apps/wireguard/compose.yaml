@@ -1,0 +1,83 @@
+# WireGuard VPN + Pi-hole (see app.yaml). Pi-hole is published only on LAN_IP: the server's own
+# DNS (systemd-resolved) keeps 127.0.0.53:53. The router opens only 51820/udp.
+services:
+  wireguard:
+    image: lscr.io/linuxserver/wireguard:latest
+    container_name: wireguard
+    restart: unless-stopped
+    labels:
+      omve.update: "auto"               # OMVE: updated automatically (ZFS snapshot first)
+      omve.critical: "true"             # SpyTower: must always be running
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW, CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    environment:
+      PUID: ${PUID}
+      PGID: ${PGID}
+      TZ: ${TZ}
+      SERVERURL: ${SERVERURL}
+      PEERS: ${PEERS}                    # keep numeric so restored peer keys stay valid
+      PEERDNS: ${PEERDNS}
+      PERSISTENTKEEPALIVE_PEERS: all
+      LOG_CONFS: "false"                 # never print peer private keys to the logs
+    volumes:
+      - ./config:/config
+    ports:
+      - "51820:51820/udp"
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    networks:
+      vpn: {ipv4_address: 172.30.53.2}
+    healthcheck:                        # the VPN interface is up
+      test: ["CMD-SHELL", "wg show wg0 >/dev/null 2>&1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 128M, pids: 128}
+
+  pihole:
+    image: pihole/pihole:latest
+    container_name: pihole
+    restart: unless-stopped
+    labels:
+      omve.update: "auto"
+      omve.critical: "true"
+    # Pi-hole starts as root, gives its DNS program (pihole-FTL) the few capabilities it needs as
+    # file capabilities and runs it as its own user (PIHOLE_UID). That needs SETFCAP and file
+    # capabilities to work, so no "no-new-privileges" here: the price of FTL not running as root.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID, SETFCAP, NET_BIND_SERVICE, KILL]
+    environment:
+      TZ: ${TZ}
+      PIHOLE_UID: ${PUID_PIHOLE}
+      PIHOLE_GID: ${PUID_PIHOLE}
+      FTLCONF_webserver_api_password: ${PIHOLE_PASSWORD}
+      FTLCONF_dns_upstreams: ${PIHOLE_UPSTREAMS}
+      FTLCONF_dns_listeningMode: "all"   # answer home and VPN clients (only reachable from them)
+      FTLCONF_webserver_port: "80"
+    volumes:
+      - ./pihole:/etc/pihole
+    ports:
+      - "${LAN_IP}:53:53/udp"
+      - "${LAN_IP}:53:53/tcp"
+      - "${PIHOLE_WEB_PORT}:80/tcp"      # admin page: http://<server>:PIHOLE_WEB_PORT/admin
+    networks:
+      vpn: {ipv4_address: 172.30.53.53}
+    healthcheck:                        # it really answers DNS (a hung Pi-hole would not)
+      test: ["CMD-SHELL", "dig +short +tries=1 +time=3 @127.0.0.1 pi.hole >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 256M, pids: 256}
+
+networks:
+  vpn:
+    ipam:
+      config:
+        - subnet: 172.30.53.0/24

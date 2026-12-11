@@ -1,0 +1,32 @@
+# storage.yaml: the disks. Disk names are the ones in /dev/disk/by-id (ls -l /dev/disk/by-id).
+fast:                         # SSD/NVMe tier, always ZFS
+  pool: flash
+  mountpoint: /mnt/flash
+  vdevs:                      # used only to create the pool
+    - mirror: [nvme-DISK_1, nvme-DISK_2]
+  import: true                # import an existing pool with this name
+  wipe: false                 # true = disks holding other data may be erased (you type the name)
+hdd:                          # hard-disk tier; remove the section for none
+  type: array                 # array (separate disks + parity, good for SMR) | zfs
+  name: bulk
+  mountpoint: /mnt/bulk
+  spindown_minutes: 20        # 0 = never
+  wipe: false
+  data: [ata-DISK_3, ata-DISK_4]
+  parity: [ata-DISK_5]        # each at least as big as the biggest data disk
+  create_policy: epmfs
+  min_free: 50G
+  delete_threshold: 50
+  scrub: {percent: 12, older_days: 10, weekday: sun}
+backups:
+  on: hdd                     # hdd | fast (fast only without features.backup)
+  disk: ata-DISK_3            # array: the data disk that holds backups/
+folders:
+  - path: media
+    on: hdd
+    subfolders: [movies, series, photos, music]
+    owner: {user: root, group: omve-media, mode: "2770", acl: true}
+    share: {name: media, smb: true}
+  - path: downloads
+    on: hdd
+    owner: {user: root, group: omve-media, mode: "2770", acl: true}

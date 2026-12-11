@@ -1,0 +1,19 @@
+[project]
+name = "omve"
+version = "0.20.0"
+description = "Turns a fresh OpenMediaVault 8 into a hardened home server from a short profile."
+requires-python = ">=3.13"
+license = "AGPL-3.0-only"
+# Runtime needs only Debian packages on the server: python3 (3.13) and python3-yaml.
+dependencies = []
+
+[tool.ruff]
+target-version = "py313"
+line-length = 110
+src = ["src", "tests"]
+# The SpyTower plugin tests (tests/test-*) keep their own style.
+extend-exclude = ["tests/test-*.py"]
+
+[tool.ruff.lint]
+# F821 (undefined name) catches the 0.18 "helper deleted, call silently failed" bug class.
+select = ["E", "F", "W", "B", "I", "UP", "SIM"]

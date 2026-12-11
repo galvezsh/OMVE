@@ -1,0 +1,10 @@
+account: {name: omve-transmission, uid: 2100, groups: [omve-media]}
+folders:
+  - {path: config}
+  - {path: watch}
+  - {path: incomplete, dataset: true, backup: false, snapshots: {}}
+needs_hdd: true
+env:
+  WEB_PORT: 9091
+  DOWNLOADS: "{hdd}/downloads"
+secrets: [WEB_USER, WEB_PASS]

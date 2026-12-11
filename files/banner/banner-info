@@ -1,0 +1,103 @@
+#!/bin/sh
+# Managed by OMVE: memory and disk lines for the login banner (fastfetch command modules).
+#   Names are padded to at least 7 chars so Memoria and Discos line up.
+#   Rows on stdin of fmt: name<TAB>used<TAB>total<TAB>kind<TAB>extra (kind: plain|health|none;
+#   health is green for ONLINE/OK, yellow for WARNING, red for anything else).
+fmt() {
+  # Continuation lines: move past the logo column (left 2 + logo 26 + right 3 = 31, fixed by
+  # OMVE's logo and fastfetch config) and the key column (9 chars + 2-space separator = 11).
+  awk -F '\t' -v pad="$(printf '\033[31C')           " -v w=7 '
+  function h(b,   u, i) {
+    split("B KiB MiB GiB TiB PiB", u, " "); i = 1
+    while (b >= 1024 && i < 6) { b /= 1024; i++ }
+    return (i == 1) ? sprintf("%d %s", b, u[i]) : sprintf("%.2f %s", b, u[i])
+  }
+  { n[NR] = $1; a[NR] = $2; s[NR] = $3; k[NR] = $4; x[NR] = $5; if (length($1) > w) w = length($1) }
+  END {
+    for (i = 1; i <= NR; i++) {
+      p = (s[i] > 0) ? int(a[i] * 100 / s[i] + 0.5) : 0
+      c = (p < 50) ? "32" : (p < 80) ? "93" : "91"
+      printf "%s%-*s  %s / %s (\033[%sm%d%%\033[0m)", (i > 1 ? "\n" pad : ""), w, n[i], h(a[i]), h(s[i]), c, p
+      if (k[i] == "plain") printf " - %s", x[i]
+      else if (k[i] == "health") printf " - \033[%sm%s\033[0m", (x[i] == "ONLINE" || x[i] == "OK") ? "32" : (x[i] == "WARNING") ? "93" : "91", x[i]
+    }
+  }'
+}
+
+# @description Rows for "Memoria": RAM, ZRAM (with compression) and disk swap if any.
+#   $1 = words after the ZRAM size held in RAM ("en RAM", "in RAM"...: the banner's language).
+memory() {
+  word=${1:-in RAM}
+  awk '/^MemTotal:/ {t = $2} /^MemAvailable:/ {a = $2}
+       END {printf "RAM\t%d\t%d\tnone\t\n", (t - a) * 1024, t * 1024}' /proc/meminfo
+  # /proc/swaps: Filename Type Size Used (KiB)
+  awk 'NR > 1 {print $1, $3, $4}' /proc/swaps | while read -r dev size used; do
+    case "$dev" in
+      /dev/zram*)
+        z=/sys/block/${dev#/dev/}
+        set -- $(cat "$z/mm_stat" 2>/dev/null)   # orig_data_size compr_data_size mem_used_total ...
+        extra=$(awk -v o="${1:-0}" -v m="${3:-0}" -v w="$word" 'BEGIN {
+          if (o == 0) exit
+          split("B KiB MiB GiB TiB", u, " "); b = m; i = 1
+          while (b >= 1024 && i < 5) { b /= 1024; i++ }
+          printf (i == 1 ? "%d %s" : "%.2f %s"), b, u[i]
+          printf " %s", w; if (m > 0 && o >= 16777216) printf " (x%.1f)", o / m }')
+        printf 'ZRAM\t%d\t%d\t%s\t%s\n' "$((used * 1024))" "$((size * 1024))" "$([ -n "$extra" ] && echo plain || echo none)" "$extra" ;;
+      *)
+        printf 'Swap\t%d\t%d\tplain\t%s\n' "$((used * 1024))" "$((size * 1024))" "$dev" ;;
+    esac
+  done
+}
+
+# @description Row for the array tier from /etc/omve/array.json: space of its mountpoint (statfs,
+#   never wakes the disks) and a state word (MergerFS has none of its own, like ZFS's ONLINE):
+#   ERROR when a disk is missing or not mounted (0 / 0 when the mountpoint is not), the last
+#   parity sync failed or is older than 7 days; WARNING when it was held back or is older than
+#   2 days (or never ran, 2 days after the array was made); else OK. Same limits as SpyTower.
+#   Parity from /var/lib/omve/parity-state.json (omve-nightly). Nothing without an array.
+array_row() {
+  f=/etc/omve/array.json
+  [ -r "$f" ] && command -v jq >/dev/null 2>&1 || return 0
+  name=$(jq -r '.name // empty' "$f"); mp=$(jq -r '.mountpoint // empty' "$f")
+  [ -n "$name" ] && [ -n "$mp" ] || return 0
+  if ! mountpoint -q "$mp"; then printf '%s\t0\t0\thealth\tERROR\n' "$name"; return 0; fi
+  state=OK
+  for d in $(jq -r '.disks[] | "\(.id)|\(.dir)"' "$f"); do
+    id=${d%%|*}; dir=${d#*|}
+    { [ -n "$id" ] && [ -e "/dev/disk/by-id/$id" ] && [ -n "$dir" ] && mountpoint -q "$dir"; } || state=ERROR
+  done
+  if [ "$state" = OK ]; then
+    p=/var/lib/omve/parity-state.json; now=$(date +%s)
+    res=$(jq -r '.result // ""' "$p" 2>/dev/null); last=$(jq -r '.last_sync // 0' "$p" 2>/dev/null)
+    [ "$last" -gt 0 ] 2>/dev/null || last=0
+    if [ "$res" = failed ]; then state=ERROR
+    elif [ "$last" -gt 0 ] && [ $((now - last)) -gt 604800 ]; then state=ERROR
+    elif [ "$res" = held ] || { [ "$last" -gt 0 ] && [ $((now - last)) -gt 172800 ]; }; then state=WARNING
+    elif [ "$last" -eq 0 ] && [ $((now - $(stat -c %Y "$f"))) -gt 172800 ]; then state=WARNING
+    fi
+  fi
+  df -B1 --output=used,size "$mp" | awk -v n="$name" -v s="$state" 'NR == 2 {printf "%s\t%s\t%s\thealth\t%s\n", n, $1, $2, s}'
+}
+
+# @description Rows for "Discos": the system disk (Root), every ZFS pool and the array tier.
+disks() {
+  df -B1 --output=used,size,fstype / | awk 'NR == 2 {printf "Root\t%s\t%s\tplain\t%s\n", $1, $2, $3}'
+  zpool list -Hp -o name,alloc,size,health 2>/dev/null | awk '{printf "%s\t%s\t%s\thealth\t%s\n", $1, $2, $3, $4}'
+  array_row
+}
+
+# @description OMV version with its release name and the OMVE version that last configured the
+#   server, on one line: "8.7.1-1 (Synchrony) - OMVE 0.18.0".
+omv_version() {
+  v=$(dpkg-query -W -f='${Version}' openmediavault 2>/dev/null)
+  n=$(sed -n 's:.*<versionname>\(.*\)</versionname>.*:\1:p' /usr/share/openmediavault/productinfo.xml 2>/dev/null)
+  o=$(cat /etc/omve/version 2>/dev/null)
+  printf '%s%s%s\n' "$v" "${n:+ ($n)}" "${o:+ - OMVE $o}"
+}
+
+case "$1" in
+  memory) memory "$2" | fmt ;;
+  disks) disks | fmt ;;
+  omv) omv_version ;;
+  *) echo "usage: $0 memory [words]|disks|omv" >&2; exit 2 ;;
+esac

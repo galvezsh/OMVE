@@ -1,0 +1,13 @@
+#!/bin/bash
+# Runs every laptop check: lint (ruff), unit tests on Python 3.13 (the server's version), byte-compile,
+# and the SpyTower plugin tests.
+set -Eeuo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+uvx ruff check src tests
+uv run --no-project --python 3.13 --with pyyaml python -m unittest discover -s tests/unit -t . -q
+python3 -m compileall -q src
+# SpyTower plugin tests
+python3 tests/test-lang.py >/dev/null
+python3 tests/test-events.py >/dev/null
+bash tests/test-smart.sh >/dev/null
+echo "tests/run: all checks passed"

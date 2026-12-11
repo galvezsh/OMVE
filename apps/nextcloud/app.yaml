@@ -1,0 +1,20 @@
+# Nextcloud + PostgreSQL + Redis. data/ and db/ are their own datasets inside the app dataset, so
+# the pre-update snapshot (recursive) holds files and database at the same instant.
+# secrets.env: NEXTCLOUD_DB_PASSWORD=…, NEXTCLOUD_REDIS_PASSWORD=… (secret files: not even
+# `docker inspect` shows them). First start: open https://<server>:NEXTCLOUD_PORT, choose
+# PostgreSQL, host nextcloud-db, user and database nextcloud, the DB password above. Then Redis:
+#   docker exec nextcloud occ config:system:set redis host --value=nextcloud-redis
+#   docker exec nextcloud occ config:system:set redis password --value='<redis password>'
+#   docker exec nextcloud occ config:system:set memcache.locking --value='\\OC\\Memcache\\Redis'
+account: {name: omve-nextcloud, uid: 2001, groups: []}
+accounts:
+  - {name: omve-nextcloud-db, uid: 2002, groups: []}
+  - {name: omve-nextcloud-redis, uid: 2003, groups: []}
+folders:
+  - {path: config}
+  - {path: data, dataset: true, mode: "0770", zfs: {recordsize: 1M}}
+  - {path: db, dataset: true, owner: omve-nextcloud-db, mode: "0700", zfs: {recordsize: 8K, logbias: throughput}}
+snapshots: {hourly: 24, daily: 14}
+env:
+  NEXTCLOUD_PORT: 8443
+secret_files: [DB_PASSWORD, REDIS_PASSWORD]

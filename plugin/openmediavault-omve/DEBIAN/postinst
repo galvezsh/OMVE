@@ -6,6 +6,9 @@ case "$1" in
         dpkg-trigger update-workbench
         # Serve the OMVE page (/spytower/) through OMV's nginx.
         if nginx -t >/dev/null 2>&1; then systemctl reload nginx || true; fi
+        # OMV's RPC daemon must load the Omve service before the timers below call it (else the
+        # first omve-alert run fails with "RPC service 'Omve' not found").
+        systemctl restart openmediavault-engined >/dev/null 2>&1 || true
         # E-mail alerts for serious problems.
         systemctl daemon-reload
         systemctl enable --now omve-alert.timer >/dev/null 2>&1 || true

@@ -1,0 +1,6 @@
+fast:
+  pool: flash
+  vdevs: [{stripe: [nvme-DISK_N1]}]
+folders:
+  - path: shared
+    share: {name: shared, smb: true}

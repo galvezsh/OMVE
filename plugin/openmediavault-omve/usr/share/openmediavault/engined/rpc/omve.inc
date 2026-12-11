@@ -20,7 +20,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     const LANGS = ["es", "en", "pt", "fr", "de", "it"];
     const EVENTS_CONF = "/etc/omve/events.conf";            // DIR, KEEP_MONTHS (Block 7)
     const EVENTS_STATE = "/var/lib/omve/events.state.json";  // omve-events' last run
-    const EVENTS_SPOOL = "/var/lib/omve/events.spool.jsonl"; // while the dataset is missing
+    const EVENTS_SPOOL = "/var/lib/omve/events.spool.jsonl"; // fallback: events folder missing
     const EVENTS_MAX = 5000;
     const VERSION_FILE = "/etc/omve/version";      // OMVE version that last configured the server
     const ARRAY_FILE = "/etc/omve/array.json";      // array tier and its disks (omve storage)
@@ -29,9 +29,13 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     const SYNC_WARN = 2 * 86400;                      // parity not synced: yellow, then red
     const SYNC_BAD = 7 * 86400;
     const BACKUP_BAD = 2 * 86400;                     // no good backup for 2 days: red
+    const MAP_FILE = "/etc/omve/storage-map.json";      // where each thing should be (omve apply)
+    const MAP_RESULT = "/var/lib/omve/storage-map.json"; // where it was at the last check (apply/nightly)
 
     /** Language of the texts of this request (page: its own; mails and OMV cards: server default). */
     private $lang = "en";
+    private $sysDev = null;   // system disk dev (isSystemDisk), and when it was read
+    private $sysDevAt = 0;
     private $texts = [];
 
     public function getName()
@@ -48,6 +52,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         $this->registerMethod("getVms");
         $this->registerMethod("getStorage");
         $this->registerMethod("getDisks");
+        $this->registerMethod("getStorageMap");
         $this->registerMethod("getHistory");
         $this->registerMethod("getEvents");
         $this->registerMethod("setCritical");
@@ -149,8 +154,9 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
      * Every GPU, sorted by PCI address, as [pci, busy %|null, temp °C|null, integrated, vm]:
      * AMD (amdgpu gpu_busy_percent + hwmon; integrated = its hwmon has the APU-only "vddnb"
      * voltage), NVIDIA (nvidia-smi, always dedicated) and display devices bound to vfio-pci
-     * (passed through to a VM: the host can no longer read them). Intel and virtual GPUs expose
-     * no simple usage counter, so they are left out.
+     * (passed through to a VM: the host can no longer read them), Intel on the i915 driver (busy
+     * = time out of RC6 sleep, intelBusy; integrated = PCI 00:02.0, its temperature is the CPU's).
+     * Intel on the newer xe driver and virtual GPUs are left out.
      */
     private function gpus(): array
     {
@@ -164,6 +170,14 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
                 if (trim(@file_get_contents("$h/in1_label") ?: "") === "vddnb") $integrated = true;
             }
             $list[basename(realpath($dev) ?: $dev)] = [floatval(trim(@file_get_contents($f) ?: "0")), $temp, $integrated, false];
+        }
+        foreach (glob("/sys/class/drm/card[0-9]*") ?: [] as $card) {
+            if (!preg_match('/card[0-9]+$/', $card)) continue;
+            if (basename(@readlink("$card/device/driver") ?: "") !== "i915") continue;
+            $pci = basename(realpath("$card/device") ?: "");
+            $busy = $this->intelBusy($card, $pci);
+            if ($pci === "" || $busy === null) continue;
+            $list[$pci] = [$busy, null, str_ends_with($pci, ":00:02.0"), false];
         }
         foreach ($this->run(["nvidia-smi", "--query-gpu=pci.bus_id,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"]) as $l) {
             $f = array_map("trim", explode(",", $l));
@@ -280,6 +294,36 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     }
 
     /** CPU busy % since the last call ([total, idle] jiffies kept in /run); 0.25 s sample at first. */
+    /**
+     * Intel i915 GPU use in % since the previous refresh: 100 - time asleep (RC6 residency, per
+     * GT; the busiest GT counts, e.g. the media GT while Plex transcodes). null = no counter.
+     */
+    private function intelBusy(string $card, string $pci): ?float
+    {
+        $files = glob("$card/gt/gt[0-9]*/rc6_residency_ms") ?: [];
+        if (!$files && is_file("$card/power/rc6_residency_ms")) $files = ["$card/power/rc6_residency_ms"];
+        if (!$files) return null;
+        $read = fn(): array => array_map(fn($f) => floatval(trim(@file_get_contents($f) ?: "0")), $files);
+        $file = "/run/omve/gpu-" . preg_replace('/[^0-9a-f.]/', "_", $pci) . ".sample";
+        $prev = json_decode(@file_get_contents($file) ?: "null", true);
+        if (!is_array($prev) || count($prev[0] ?? []) !== count($files) || (microtime(true) - floatval($prev[1] ?? 0)) > 60) {
+            $prev = [$read(), microtime(true)];
+            usleep(250000);
+        }
+        $now = [$read(), microtime(true)];
+        @mkdir(dirname($file), 0700, true);
+        @file_put_contents($file, json_encode($now));
+        $ms = ($now[1] - $prev[1]) * 1000;
+        if ($ms <= 0) return 0.0;
+        $busy = 0.0;
+        foreach ($now[0] as $i => $v) {
+            $asleep = $v - floatval($prev[0][$i] ?? $v);
+            if ($asleep < 0) $asleep = $ms;                    // counter reset: count it as idle
+            $busy = max($busy, 100 * (1 - min($asleep, $ms) / $ms));
+        }
+        return $busy;
+    }
+
     private function cpuBusy(): float
     {
         $read = function (): array {
@@ -382,9 +426,10 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     /**
      * A disk's SMART health in plain words: [level, notes]. Each note: code (stable, for the
      * issue id), level (bad/warn, or none = shown only), text. Counters that are normal on old
-     * disks (reallocated sectors, cable errors) only warn when they grow.
+     * disks (reallocated sectors, cable errors) only warn when they grow. The system disk has no
+     * mirror: its wear (>= 90 %) and growing reallocated sectors are red (mailed by omve-alert).
      */
-    private function diskAssess(array $d): array
+    private function diskAssess(array $d, bool $system = false): array
     {
         $notes = [];
         $note = function (string $code, string $level, string $text) use (&$notes) {
@@ -396,7 +441,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         if (($d["uncorrectable"] ?? 0) > 0) $note("uncorrectable", "bad", $this->t("n_uncorrectable", ["n" => $d["uncorrectable"]]));
         $r = $d["realloc"] ?? null;
         $rb = $d["realloc_base"] ?? $r;
-        if ($r !== null && $r > $rb) $note("realloc", "warn", $this->t("n_realloc", ["a" => $rb, "b" => $r]));
+        if ($r !== null && $r > $rb) $note("realloc", $system ? "bad" : "warn", $this->t("n_realloc", ["a" => $rb, "b" => $r]));
         elseif ($r > 0) $note("realloc-old", "none", $this->t("n_realloc_old", ["n" => $r]));
         $c = $d["crc"] ?? null;
         $cb = $d["crc_base"] ?? $c;
@@ -407,12 +452,22 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             if ($t >= $b) $note("temp", "bad", $this->t("n_temp_bad", ["t" => $t]));
             elseif ($t >= $w) $note("temp", "warn", $this->t("n_temp_warn", ["t" => $t]));
         }
+        $w = $d["wear"] ?? null;
+        if ($w !== null && empty($d["nvme"])) {   // SATA SSD (system disk too): same limits as NVMe
+            if ($system && $w >= 90) $note("ssd-wear", "bad", $this->t("n_sys_wear", ["p" => $w]));
+            elseif ($w >= 100) $note("ssd-wear", "bad", $this->t("n_nvme_worn", ["p" => $w]));
+            elseif ($w >= 90) $note("ssd-wear", "warn", $this->t("n_nvme_wear", ["p" => $w]));
+        }
+        $us = $d["unsafe"] ?? null;
+        $ub = $d["unsafe_base"] ?? $us;
+        if ($us !== null && $us > $ub) $note("unsafe", "warn", $this->t("n_unsafe", ["n" => $us - $ub]));
         $n = $d["nvme"] ?? null;
         if ($n) {
             if (($n["critical_warning"] ?? 0) > 0) $note("nvme-critical", "bad", $this->t("n_nvme_critical", ["c" => $n["critical_warning"]]));
             if (isset($n["spare"], $n["spare_threshold"]) && $n["spare"] < $n["spare_threshold"]) $note("nvme-spare", "bad", $this->t("n_nvme_spare", ["p" => $n["spare"]]));
             $u = $n["percentage_used"] ?? 0;
-            if ($u >= 100) $note("nvme-wear", "bad", $this->t("n_nvme_worn", ["p" => $u]));
+            if ($system && $u >= 90) $note("nvme-wear", "bad", $this->t("n_sys_wear", ["p" => $u]));
+            elseif ($u >= 100) $note("nvme-wear", "bad", $this->t("n_nvme_worn", ["p" => $u]));
             elseif ($u >= 90) $note("nvme-wear", "warn", $this->t("n_nvme_wear", ["p" => $u]));
             if (($n["media_errors"] ?? 0) > 0) $note("nvme-media", "warn", $this->t("n_nvme_media", ["n" => $n["media_errors"]]));
         }
@@ -424,7 +479,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     /** One disk for the page: identity, SMART values, level and notes. */
     private function diskInfo(array $d, int $now): array
     {
-        [$level, $notes] = $this->diskAssess($d);
+        [$level, $notes] = $this->diskAssess($d, $this->isSystemDisk($d));
         $type = !empty($d["usb"]) ? "USB" : (!empty($d["nvme"]) ? "NVMe" : (empty($d["rotational"]) ? "SSD" : "HDD"));
         return [
             "id" => $d["id"] ?? "", "name" => preg_replace('/^(ata|nvme|scsi|usb)-/', "", strval($d["id"] ?? "")),
@@ -434,7 +489,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             "temp" => $d["temp"] ?? null, "hours" => $d["hours"] ?? null,
             "realloc" => $d["realloc"] ?? null, "pending" => $d["pending"] ?? null,
             "uncorrectable" => $d["uncorrectable"] ?? null, "crc" => $d["crc"] ?? null,
-            "wear" => $d["nvme"]["percentage_used"] ?? null,
+            "wear" => $d["nvme"]["percentage_used"] ?? $d["wear"] ?? null,
             "checked" => isset($d["checked"]) ? $this->duration(max(0, $now - intval($d["checked"]))) : null,
             "level" => $level, "notes" => $notes,
         ];
@@ -569,7 +624,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         }
         foreach ($sm["disks"] as $id => $d) {
             if (isset($seen[$id])) continue;
-            [, $notes] = $this->diskAssess($d);
+            [, $notes] = $this->diskAssess($d, $this->isSystemDisk($d));
             $short = preg_replace('/^(ata|nvme|scsi|usb)-/', "", $id);
             foreach ($notes as $n) {
                 if ($n["level"] !== "none") $add("smart:$id:{$n['code']}", $n["level"], $this->t("i_disk", ["disk" => $short, "text" => $n["text"]]));
@@ -695,7 +750,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             }
             $s = $bk["sync"];
             if ($s["result"] === "failed") $add("bulk:$n:sync-failed", "bad", $this->t("i_sync_failed", ["name" => $n, "error" => $s["error"]]), $snap, $this->t("open_snapraid"));
-            if ($s["result"] === "held") $add("bulk:$n:sync-held", "warn", $this->t("i_sync_held", ["name" => $n, "n" => $s["removed"]]), $snap, $this->t("open_snapraid"));
+            if ($s["result"] === "held") $add("bulk:$n:sync-held", "bad", $this->t("i_sync_held", ["name" => $n, "n" => $s["removed"]]), $snap, $this->t("open_snapraid"));
             if ($s["ago"] !== "" && $s["level"] !== "ok") $add("bulk:$n:sync-old", $s["level"], $this->t("i_sync_old", ["name" => $n, "ago" => $s["ago"]]), $snap, $this->t("open_snapraid"));
             if ($s["ago"] === "" && $s["level"] === "warn") $add("bulk:$n:sync-never", "warn", $this->t("i_sync_never", ["name" => $n]), $snap, $this->t("open_snapraid"));
             if ($bk["errors"] > 0) $add("bulk:$n:errors", "bad", $this->t("i_parity_errors", ["name" => $n, "n" => $bk["errors"]]), $snap, $this->t("open_snapraid"));
@@ -707,12 +762,76 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             if ($b["result"] === "failed") $add("backup:failed", "bad", $this->t("i_backup_failed", ["error" => $b["error"]]), $borg, $this->t("open_borg"));
             elseif ($b["ago"] !== "" && $b["level"] === "bad") $add("backup:old", "bad", $this->t("i_backup_old", ["ago" => $b["ago"]]), $borg, $this->t("open_borg"));
             elseif ($b["ago"] === "" && $b["level"] === "bad") $add("backup:never", "bad", $this->t("i_backup_never"));
+            if ($b["result"] === "warning") $add("backup:warning", "warn", $this->t("i_backup_warning", ["warning" => $b["warning"]]), $borg, $this->t("open_borg"));
             foreach ($b["dumps"] as $d) {
                 if (!$d["ok"]) $add("backup:dump:{$d['name']}", "bad", $this->t("i_dump_failed", ["name" => $d["name"],
                     "error" => $d["error"] === "stopped" ? $this->t("dump_stopped") : $d["error"]]));
             }
             if ($b["checkLevel"] === "bad") $add("backup:check", "bad", $this->t("i_check_failed"), $borg, $this->t("open_borg"));
         }
+    }
+
+    // ---- storage map (omve: /etc/omve/storage-map.json + the last check's result) ---------------
+
+    /** Rows of the last check, keyed "id|path". */
+    private function mapResult(): array
+    {
+        $out = [];
+        foreach ($this->jsonFile(self::MAP_RESULT)["items"] ?? [] as $r) {
+            $out[strval($r["id"] ?? "") . "|" . strval($r["path"] ?? "")] = $r;
+        }
+        return $out;
+    }
+
+    /** "system disk", "fast pool", "hard disks (vault-d2)", "other (/dev/sdh1)" in the request's language. */
+    private function placeText(string $kind, string $label): string
+    {
+        $key = ["system" => "where_system", "fast" => "where_fast", "hdd" => "where_hdd"][$kind] ?? "where_other";
+        $txt = $this->t($key, ["what" => str_starts_with($kind, "other:") ? substr($kind, 6) : $kind]);
+        return $txt . ($label !== "" ? " ($label)" : "");
+    }
+
+    /** A thing in the wrong place is red (mailed by omve-alert): one issue per item. */
+    private function mapIssues(callable $add): void
+    {
+        $seen = [];
+        foreach ($this->mapResult() as $r) {
+            $id = strval($r["id"] ?? "");
+            if (($r["state"] ?? "") !== "wrong" || isset($seen[$id])) continue;
+            $seen[$id] = true;
+            $add("map:$id", "bad", $this->t("i_map_wrong", ["name" => $id, "path" => strval($r["path"] ?? ""),
+                "found" => $this->placeText(strval($r["found"] ?? ""), strval($r["label"] ?? "")),
+                "expect" => $this->placeText(strval($r["expect"] ?? ""), "")]));
+        }
+    }
+
+    /** The storage map for the Discos tab: every path with its place, state and protection, the
+     *  last check, and the last good copies (image from sysDisk(), Borg and parity from nightly.json). */
+    public function getStorageMap($params, $context)
+    {
+        $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
+        if (!empty($params)) $this->validateMethodParams($params, "rpc.omve.lang");
+        $this->useLang($params["lang"] ?? null);
+        $exp = $this->jsonFile(self::MAP_FILE);
+        $res = $this->jsonFile(self::MAP_RESULT);
+        $found = $this->mapResult();
+        $rows = [];
+        foreach ($exp["items"] ?? [] as $it) {
+            foreach ($it["paths"] ?? [] as $p) {
+                $r = $found[$it["id"] . "|" . $p["path"]] ?? [];
+                $rows[] = ["id" => strval($it["id"]), "path" => strval($p["path"]), "expect" => strval($p["expect"]),
+                    "found" => strval($r["found"] ?? ""), "label" => strval($r["label"] ?? ""),
+                    "state" => strval($r["state"] ?? "unknown"), "protection" => array_values($it["protection"] ?? [])];
+            }
+        }
+        $conf = $this->jsonFile(self::NIGHTLY_CONF);
+        $n = $this->jsonFile(self::NIGHTLY_FILE);
+        $img = $this->sysDisk()["image"];
+        return ["rows" => $rows, "fast" => strval($exp["fast_pool"] ?? ""), "hdd" => strval($exp["hdd_pool"] ?? $exp["array"] ?? ""),
+            "checked" => intval($res["checked"] ?? 0), "by" => strval($res["by"] ?? ""),
+            "time" => time(), "image" => $img["state"] === "none" ? null : intval($img["last"]),
+            "borg" => empty($conf["backup"]["enabled"]) ? null : intval($n["backup"]["last_ok"] ?? 0),
+            "parity" => empty($conf["parity"]["enabled"]) ? null : intval($n["parity"]["last_sync"] ?? 0)];
     }
 
     // ---- history: CPU and network (OMV's own collectd statistics) -----------------------------
@@ -813,8 +932,8 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
     }
 
     /** Event history for the "Eventos" view (written by omve-events): the last 1, 7 or 30 days,
-     *  newest first, at most EVENTS_MAX. store: ok (on the events dataset) | spool (dataset
-     *  missing: on the system disk) | none (the profile has no `use: events` dataset). */
+     *  newest first, at most EVENTS_MAX. store: ok (in the events folder) | spool (the folder
+     *  /var/lib/omve/events is missing) | none (no events.conf yet: omve apply not run). */
     public function getEvents($params, $context)
     {
         $this->validateMethodContext($context, ["role" => OMV_ROLE_ADMINISTRATOR]);
@@ -909,6 +1028,17 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             // backup plugin not installed or not set up: "none"
         }
         return ["main" => $main, "image" => $img];
+    }
+
+    /** True when a smart.json entry is the system disk (its dev = sysDisk()["main"]["dev"];
+     *  remembered for 10 s so one request asks lsblk once). */
+    private function isSystemDisk(array $d): bool
+    {
+        if ($this->sysDev === null || time() - $this->sysDevAt > 10) {
+            $this->sysDev = strval($this->sysDisk()["main"]["dev"] ?? "");
+            $this->sysDevAt = time();
+        }
+        return $this->sysDev !== "" && strval($d["dev"] ?? "") === $this->sysDev;
     }
 
     /** Issues of the system disk's weekly image (it replaces a second system disk). */
@@ -1017,6 +1147,7 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
         // Pools: state, disk errors, scrub and SMART (detail in diskIssues); here only the space.
         $this->diskIssues($add);
         $this->nightlyIssues($add);
+        $this->mapIssues($add);
         foreach ($storage as $d) {
             $n = $d["name"];
             if ($n !== "Root" && $d["health"] !== "ONLINE") continue;   // already reported above

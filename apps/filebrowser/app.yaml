@@ -1,0 +1,12 @@
+# FileBrowser Quantum: move and rename downloads and media from a browser (LAN or VPN); the
+# server does the work. secrets.env: FILEBROWSER_ADMIN_PASSWORD=<12+ characters> (user "admin",
+# set again at every start).
+account: {name: omve-filebrowser, uid: 2103, groups: [omve-media]}
+folders:
+  - {path: data}
+needs_hdd: true
+env:
+  WEB_PORT: 8080
+  MEDIA: "{hdd}/media"
+  DOWNLOADS: "{hdd}/downloads"
+secrets: [ADMIN_PASSWORD]

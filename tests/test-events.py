@@ -75,7 +75,7 @@ def test_containers():
         "a": ct(finished="2026-12-03T10:05:00Z", exit_=1, restarts=3),          # crash loop
         "b": ct(running=False, finished="2026-12-03T10:05:00Z", exit_=2),        # died
         "c": ct(running=False, finished="2026-12-03T10:05:00Z", exit_=137, oom=True),
-        "d": ct(running=False, finished="2026-12-03T10:05:00Z", exit_=143),      # docker stop
+        "d": ct(running=False, finished="2026-12-03T10:05:00Z", exit_=143, health="unhealthy"),  # docker stop
         "e": ct(health="unhealthy"),
         "f": ct(),                                                                # recovered
         "g": ct(id_="bbb", running=False, finished="2026-12-03T10:05:00Z", exit_=9),  # recreated
@@ -93,8 +93,11 @@ def test_containers():
     check("containers: died with exit code", find(out, "ct_died", name="b", exit=2) != [])
     check("containers: OOM", ("c", "ct_oom") in types)
     check("containers: clean stop is info", ("d", "ct_stopped") in types)
+    check("containers: a stopped container is not 'unhealthy'", ("d", "ct_unhealthy") not in types)
     check("containers: unhealthy / healthy again", ("e", "ct_unhealthy") in types and ("f", "ct_healthy") in types)
     check("containers: recreated or new = no event", not any(o in ("g", "h") for o, _ in types), types)
+    stopped = ev.container_snapshot([{"Name": "/y", "State": {"Running": False, "Health": {"Status": "unhealthy"}}}])
+    check("containers: snapshot keeps no health for a stopped container", stopped["y"]["health"] == "")
     snap = ev.container_snapshot([{"Name": "/x", "Id": "0123456789abcdef", "RestartCount": 2,
                                    "Image": "sha256:abcdef0123456789abcdef", "Config": {"Image": "img:1"},
                                    "State": {"Running": True, "ExitCode": 0, "Health": {"Status": "starting"}}}])
@@ -145,37 +148,34 @@ def test_vms():
 
 
 def test_storage():
-    """Spool while the dataset is missing, flush, month files, gzip, retention, spool cap."""
+    """Spool while the events folder is missing, flush, month files, gzip, retention, spool cap."""
     with tempfile.TemporaryDirectory() as tmp:
         spool = os.path.join(tmp, "spool.jsonl")
-        notmounted = os.path.join(tmp, "events")
-        os.mkdir(notmounted)
+        evdir = os.path.join(tmp, "events")
         now = int(time.mktime((2026, 12, 3, 12, 0, 0, 0, 0, -1)))
         e1 = ev.event(now, "system", "bad", "unclean", "server", {}, "journal", "x")
-        check("storage: plain folder (pool missing) -> spool",
-              ev.store([e1], notmounted, 12, now, spool) == "spool" and len(ev.read_lines(spool)) == 1)
-        real_ok = ev.store_ok
-        ev.store_ok = lambda d: d == notmounted         # pretend the dataset is mounted
-        try:
-            nov = int(time.mktime((2026, 11, 20, 12, 0, 0, 0, 0, -1)))
-            old = int(time.mktime((2025, 10, 1, 12, 0, 0, 0, 0, -1)))
-            with open(os.path.join(notmounted, "2025-10.jsonl"), "w") as f:
-                f.write("{}\n")
-            with open(os.path.join(notmounted, "2026-11.jsonl"), "w") as f:
-                f.write(json.dumps(ev.event(nov, "system", "info", "boot", "server", {}, "journal", "")) + "\n")
-            e2 = ev.event(now, "system", "info", "boot", "server", {}, "journal", "")
-            check("storage: back -> spool flushed", ev.store([e2], notmounted, 12, now, spool) == "ok"
-                  and not os.path.exists(spool))
-            files = sorted(os.listdir(notmounted))
-            check("storage: old month gzipped, older than 12 months deleted",
-                  files == ["2026-11.jsonl.gz", "2026-12.jsonl"], files)
-            check("storage: current month has spool + new event",
-                  [x["type"] for x in ev.read_lines(os.path.join(notmounted, "2026-12.jsonl"))] == ["unclean", "boot"])
-            ev.store([ev.event(nov, "system", "info", "vm_start", "v", {}, "libvirt", "")], notmounted, 12, now, spool)
-            check("storage: late event appended to a gzipped month",
-                  [x["type"] for x in ev.read_lines(os.path.join(notmounted, "2026-11.jsonl.gz"))] == ["boot", "vm_start"])
-        finally:
-            ev.store_ok = real_ok
+        check("storage: folder missing -> spool",
+              ev.store([e1], evdir, 12, now, spool) == "spool" and len(ev.read_lines(spool)) == 1)
+        check("storage: no DIR -> not ok", not ev.store_ok(""))
+        os.mkdir(evdir)
+        check("storage: a plain folder is ok (no mount needed)", ev.store_ok(evdir))
+        nov = int(time.mktime((2026, 11, 20, 12, 0, 0, 0, 0, -1)))
+        old = int(time.mktime((2025, 10, 1, 12, 0, 0, 0, 0, -1)))
+        with open(os.path.join(evdir, "2025-10.jsonl"), "w") as f:
+            f.write("{}\n")
+        with open(os.path.join(evdir, "2026-11.jsonl"), "w") as f:
+            f.write(json.dumps(ev.event(nov, "system", "info", "boot", "server", {}, "journal", "")) + "\n")
+        e2 = ev.event(now, "system", "info", "boot", "server", {}, "journal", "")
+        check("storage: back -> spool flushed", ev.store([e2], evdir, 12, now, spool) == "ok"
+              and not os.path.exists(spool))
+        files = sorted(os.listdir(evdir))
+        check("storage: old month gzipped, older than 12 months deleted",
+              files == ["2026-11.jsonl.gz", "2026-12.jsonl"], files)
+        check("storage: current month has spool + new event",
+              [x["type"] for x in ev.read_lines(os.path.join(evdir, "2026-12.jsonl"))] == ["unclean", "boot"])
+        ev.store([ev.event(nov, "system", "info", "vm_start", "v", {}, "libvirt", "")], evdir, 12, now, spool)
+        check("storage: late event appended to a gzipped month",
+              [x["type"] for x in ev.read_lines(os.path.join(evdir, "2026-11.jsonl.gz"))] == ["boot", "vm_start"])
         with open(spool, "w") as f:
             f.write("".join('{"n":%d,"pad":"%s"}\n' % (i, "x" * 90) for i in range(1000)))
         ev.trim_spool(spool, high=50_000, low=20_000)

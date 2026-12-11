@@ -4,9 +4,9 @@
 Each run reads every source from where the last run stopped (journal cursor, last snapshot of
 containers and VMs), turns what happened into events, groups bursts
 (23 failed SSH logins = one event) and appends them in one write per run:
-  - to <DIR>/YYYY-MM.jsonl on the `use: events` dataset (/etc/omve/events.conf), older months
-    gzip-compressed, months beyond KEEP_MONTHS deleted;
-  - to a small spool on the system disk while that dataset is missing; it moves when it is back.
+  - to <DIR>/YYYY-MM.jsonl (DIR = /var/lib/omve/events on the system disk, /etc/omve/events.conf),
+    older months gzip-compressed, months beyond KEEP_MONTHS deleted;
+  - to a small spool (fallback) while events.conf or that folder is missing; it moves when back.
 One event = one JSON line: ts, kind, level, type, obj, v (values for the page's text
 "ev_<type>"), src (where it came from) and raw (the original line).
 Python 3 standard library only. Parsing is kept apart from I/O so tests/test-events.py can feed
@@ -198,7 +198,8 @@ def container_snapshot(inspect):
             "exit": st.get("ExitCode", 0),
             "oom": bool(st.get("OOMKilled")),
             "restarts": c.get("RestartCount", 0),
-            "health": (st.get("Health") or {}).get("Status") or "",
+            # Docker marks a stopped container "unhealthy": no health while it is not running.
+            "health": ((st.get("Health") or {}).get("Status") or "") if st.get("Running") else "",
             "image": (c.get("Config") or {}).get("Image") or "",
             "imgid": (c.get("Image") or "")[:19],
         }
@@ -252,7 +253,7 @@ def diff_containers(old, new, ts, exits=None):
                 out.append(event(ts, "containers", "bad", "ct_died", name, v, src, ""))
             elif not n["running"]:
                 out.append(event(ts, "containers", "info", "ct_stopped", name, v, src, ""))
-        if n["health"] != o.get("health"):
+        if n["running"] and n["health"] != o.get("health"):
             if n["health"] == "unhealthy":
                 out.append(event(ts, "containers", "warn", "ct_unhealthy", name, {"name": name}, src, ""))
             elif n["health"] == "healthy" and o.get("health") == "unhealthy":
@@ -383,9 +384,8 @@ def load_conf(path=CONF):
 
 
 def store_ok(d):
-    """True when the events dataset is mounted and writable (a missing pool leaves an empty
-    folder at its mountpoint, which is not a mountpoint)."""
-    return bool(d) and os.path.ismount(d) and os.access(d, os.W_OK)
+    """True when the events folder exists and is writable (a plain folder on the system disk)."""
+    return bool(d) and os.path.isdir(d) and os.access(d, os.W_OK)
 
 
 def append_months(d, events):

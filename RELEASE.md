@@ -20,8 +20,10 @@ testing, so **do not delete it earlier**.
 ## Check
 - [ ] **E-mail**: with a real address and app password in the test profile, the test e-mail,
       the serious-problem alert and the "resolved" one arrive.
-- [ ] `shellcheck -x -S style omve lib/*.sh` clean (on a machine with shellcheck).
-- [ ] Full test from a clean OMV install with a copy of `profiles/profile.yaml`.
-- [ ] `OMVE_VERSION` in `omve` = 1.0.0 and the plugin version up to date.
+- [ ] `tests/run` clean; `shellcheck -S style` on the plugin's scripts (on a machine with it).
+- [ ] Full runs L1, L2, L3 from omv8-clean (specs/rebuild/testing.md §6) and one with the
+      owner's own profile.
+- [ ] `VERSION` in `src/omve/__init__.py` and `pyproject.toml` = 1.0.0, plugin version up to date.
+- [ ] Merge `rebuild` into `main` only with the owner's OK.
 - [ ] README: status, requirements and instructions up to date.
 - [ ] Choose a licence (`LICENSE`) if it is published.

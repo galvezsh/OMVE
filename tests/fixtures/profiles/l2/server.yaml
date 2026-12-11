@@ -1,0 +1,6 @@
+# L2: mirror NVMe fast tier, ZFS mirror hdd tier, no mail, no VMs.
+admin: {user: sysadmin, uid: 1000}
+smb: {user: smbuser, uid: 1001}
+features: {vms: false}
+memory: {arc_max_gib: 2}
+# The test VM boots from USB: Docker data goes to the fast pool.

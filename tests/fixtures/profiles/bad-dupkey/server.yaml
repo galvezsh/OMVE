@@ -1,0 +1,4 @@
+admin: {user: sysadmin}
+smb: {user: smbuser}
+admin: {user: other}
+mail: {to: you@example.com}

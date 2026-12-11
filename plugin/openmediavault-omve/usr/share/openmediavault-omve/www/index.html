@@ -86,12 +86,14 @@
           <div id="storage" class="bars"></div>
         </section>
       </div>
+      <div class="cols">
       <section class="card" id="syscard" hidden>
         <h2><span data-i18n="sysdisk">System disk</span> <span id="sdstate" class="pill none"></span></h2>
         <div id="sysdisk" class="sysdisk"></div>
         <div id="sdfacts" class="facts"></div>
       </section>
       <div id="backup" hidden></div>
+      </div>
     </div>
 
     <div id="view-disks" class="session-only" hidden>
@@ -107,6 +109,7 @@
         <p id="oempty" class="empty" hidden data-i18n="none">None.</p>
       </section>
       </div>
+      <div class="group" id="g-map" hidden><h3 data-i18n="map_title">Storage map</h3><div id="smap"></div></div>
       <div class="foot">
         <span id="smartfoot"></span>
         <a class="goto button" href="/#/storage/smart/devices" target="omv" data-i18n="smart_button">SMART in OMV ↗</a>

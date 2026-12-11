@@ -17,3 +17,14 @@ dist/
 
 # Agent working notes (local only: they hold personal data)
 CONTEXT.md
+# Python
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+# VM test helpers: private disk models/serials
+tests/vm/private.env
+# Old agent notes (0.18 history), local only
+CONTEXT-*.md
+# Profile fixtures: fake secrets, needed by the tests
+!tests/fixtures/profiles/**/secrets.env

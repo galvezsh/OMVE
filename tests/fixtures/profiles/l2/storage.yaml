@@ -1,0 +1,15 @@
+fast:
+  pool: flash
+  vdevs: [{mirror: [nvme-DISK_N1, nvme-DISK_N2]}]
+hdd:
+  type: zfs
+  name: tank
+  vdevs: [{mirror: [ata-DISK_A1, ata-DISK_A2]}]
+folders:
+  - path: media
+    share: {name: media, smb: true}
+    snapshots: {weekly: 4}
+    zfs: {recordsize: 1M}
+  - path: projects
+    on: fast
+    snapshots: {hourly: 24, daily: 7}

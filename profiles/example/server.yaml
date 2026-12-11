@@ -1,0 +1,44 @@
+# server.yaml: the machine. Every key is shown with its default; change what you need.
+# Check it with: omve check --profile <this folder>   (`omve profile` prints the result)
+language: auto                # auto (system language) | es | en | pt | fr | de | it
+admin:                        # your account: SSH with keys only (keys/*.pub), sudo with password
+  user: sysadmin
+  uid: 1000
+smb:                          # the account for Samba shares
+  user: smbuser
+  uid: 1001
+ssh:
+  port: 22
+mail:                         # alerts and reports; remove the whole section for no mail
+  to: you@example.com
+  user: you@example.com       # login on the mail server (default: to); password: MAIL_PASSWORD
+  cc: ""
+  server: smtp.gmail.com
+  port: 587
+  tls: starttls               # none | ssl | starttls
+features:
+  docker: true                # apps from apps/
+  vms: true                   # KVM virtual machines (needs /dev/kvm)
+  dashboard: true             # SpyTower page in OMV
+  backup: true                # nightly encrypted Borg backup (needs BACKUP_PASSPHRASE)
+kernel:
+  pve_version: ""             # "" = omv-extras default, or like "6.17"
+memory:
+  arc_max_gib: null           # ZFS cache limit in GiB; null = half the RAM
+system:
+  care: true                  # system disk: no swap on disk, noatime, journal cap
+  writecache: false           # true = logs in RAM, flushed daily
+extra_packages: []            # more Debian packages or OMV plugins
+vms:
+  shutdown_timeout: 60        # seconds to wait for VMs at power-off
+health:
+  system_image:               # weekly image of the system disk (on the backups place)
+    method: fsarchiver        # dd | ddfull | fsarchiver | borg | rsync
+    keep: 4
+backup:
+  time: "01:30"               # nightly job (quotes needed)
+  keep: {daily: 7, weekly: 4, monthly: 6}
+  check_day: 1                # day of the month for `borg check` (0 = never)
+  exclude: []                 # paths relative to the fast pool, e.g. apps/plex/cache
+events:
+  keep_months: 12             # SpyTower events history

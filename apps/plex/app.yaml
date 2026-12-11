@@ -1,0 +1,13 @@
+# Plex Media Server: media read-only. secrets.env: PLEX_CLAIM=<claim token> (optional, only for
+# the first start: https://www.plex.tv/claim, valid 4 minutes).
+# Hardware transcoding (Plex Pass): add `devices: [/dev/dri]` here and uncomment `devices:` in
+# compose.yaml.
+account: {name: omve-plex, uid: 2102, groups: [omve-media]}
+folders:
+  - {path: config}
+  - {path: transcode, dataset: true, backup: false, snapshots: {}, zfs: {recordsize: 1M, quota: 50G}}
+needs_hdd: true
+env:
+  MEDIA: "{hdd}/media"
+  CPUS: 2                      # at most the server's CPU count
+secrets: [CLAIM]

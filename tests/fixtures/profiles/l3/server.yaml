@@ -1,0 +1,5 @@
+# L3: one NVMe, no hdd tier, so no nightly backup.
+admin: {user: sysadmin}
+smb: {user: smbuser}
+features: {vms: false, backup: false}
+# The test VM boots from USB: Docker data goes to the fast pool.

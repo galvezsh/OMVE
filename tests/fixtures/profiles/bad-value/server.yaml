@@ -1,0 +1,6 @@
+# L1 (owner's shape): mirror NVMe fast tier, array hdd tier, every feature on.
+admin: {user: sysadmin}
+ssh: {port: 70000}
+smb: {user: smbuser}
+mail: {to: you@example.com}
+system: {writecache: false}

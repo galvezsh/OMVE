@@ -13,7 +13,7 @@
   Check: no reference to defaults.yaml/example.yaml left outside old specs.
 - [x] T6: VM full test from `deraid-limpio` with tmp/ helpers adapted: stage 1, stage 2, third
   run changes nothing; rollback test stack; shellcheck in the VM (AC6, AC7).
-- [x] T7 (owner copies tmp/perfil-privado-0.13.yaml to OMVE-perfil): Owner's private profile converted to the complete format (AC8). Check: profile_check
+- [x] T7 (owner copies tmp/perfil-privado-0.13.yaml to the private profile repo): Owner's private profile converted to the complete format (AC8). Check: profile_check
   passes on it.
 
 ## Results (2026-12-05, VM from `deraid-limpio`, OMV 8.8.3)

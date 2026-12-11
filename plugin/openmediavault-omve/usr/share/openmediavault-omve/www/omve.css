@@ -94,6 +94,10 @@ a.tile:hover { outline: 2px solid var(--accent); }
 .issue .goto { color: var(--accent); font-size: .85rem; }
 .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem; }
 .cols.single { grid-template-columns: 1fr; }
+/* A pair whose other half is hidden takes the whole width (system disk + backups). */
+.cols:has(> [hidden]) { grid-template-columns: 1fr; }
+#backup > .card { height: 100%; }
+.facts b { overflow-wrap: anywhere; }
 .table { width: 100%; border-collapse: collapse; }
 .table th { text-align: left; color: var(--muted); font-weight: 600; font-size: .8rem;
   text-transform: uppercase; letter-spacing: .04em; padding: .4rem .6rem; border-bottom: 1px solid var(--line); }

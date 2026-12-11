@@ -360,6 +360,7 @@ function sectorsCell(d) {
   const c = el("span", (d.pending > 0 || d.uncorrectable > 0) ? "t-bad" : d.realloc > 0 ? "t-warn" : null,
     [d.realloc, d.pending, d.uncorrectable].map(num).join(" / "));
   c.title = t("sectors_title");
+  if (d.wear !== null && d.wear !== undefined) c.append(" · " + t("wear", { p: d.wear }));   // SATA SSD
   return td(t("th_sectors"), c, "num");
 }
 function smartCell(d) {
@@ -468,7 +469,7 @@ function renderBulk(b) {
   if (!b) return;
   const card = el("section", "card");
   const lvl = ["bad", "warn"].find((l) => b.sync.level === l || b.scrub.level === l || (l === "bad" && (b.errors > 0 || b.sync.result === "failed"
-    || b.disks.some((d) => !d.mounted)))) || (b.sync.result === "held" ? "warn" : "ok");
+    || b.sync.result === "held" || b.disks.some((d) => !d.mounted)))) || "ok";
   const h = el("h2", null, b.name + " ");
   h.title = b.mountpoint;
   h.append(el("span", "pill " + lvl, t("s_" + lvl)), omvLink("/services/snapraid", t("open_snapraid")));
@@ -491,12 +492,60 @@ function renderBulk(b) {
   const facts = el("div", "facts");
   const fact = (label, value, cls) => { const s = el("span", null, label + " "); s.append(el("b", cls, value)); facts.append(s); };
   const cls = (l) => (l === "bad" ? "t-bad" : l === "warn" ? "t-warn" : null);
-  fact(t("f_parity"), b.sync.text, b.sync.result === "failed" ? "t-bad" : b.sync.result === "held" ? "t-warn" : cls(b.sync.level));
+  fact(t("f_parity"), b.sync.text, ["failed", "held"].includes(b.sync.result) ? "t-bad" : cls(b.sync.level));
   if (b.changes) fact(t("f_changes"), b.changes);
   fact(t("f_scrub"), b.scrub.text, cls(b.scrub.level));
   if (b.errors > 0) fact(t("f_errors"), String(b.errors), "t-bad");
   card.append(facts);
   $("bulk").replaceChildren(card);
+}
+
+// The storage map (last group of Discos): every place OMVE uses, where it should be, where it was
+// at the last check (omve apply or the nightly job), how it is protected; then the last good copies.
+const mapName = (id) => (id.startsWith("folder:") ? t("map_folder", { path: id.slice(7) }) : t("map_" + id.replace(/-/g, "_")));
+function renderMap(m) {
+  $("g-map").hidden = !m || !m.rows.length;
+  if (!m || !m.rows.length) return;
+  const card = el("section", "card");
+  const lvl = m.rows.some((r) => r.state === "wrong") ? "bad" : "ok";
+  const h = el("h2", null, t("map_title") + " ");
+  h.append(el("span", "pill " + lvl, t("s_" + lvl)));
+  if (m.checked) h.append(el("span", "count", t("map_checked", { ago: agoText(Math.max(0, m.time - m.checked)) })));
+  card.append(h);
+  const table = el("table", "table disks");
+  table.append(thead([[t("th_what")], [t("th_path")], [t("th_place")], [t("th_protection")]]));
+  const body = el("tbody");
+  const stateCls = { ok: "ok", wrong: "bad", absent: "none", unknown: "none" };
+  for (const r of m.rows) {
+    const tr = el("tr");
+    const where = r.state === "wrong" ? t("map_wrong", { found: placeShort(m, r.found, r.label), expect: placeShort(m, r.expect, "") })
+      : r.state === "absent" ? t("map_absent") : r.state === "ok" ? placeShort(m, r.found, r.label) : t("map_unknown");
+    const place = el("span", "pill " + (stateCls[r.state] || "none"), where);
+    tr.append(td(null, mapName(r.id)), td(t("th_path"), r.path), td(t("th_place"), place),
+      td(t("th_protection"), r.protection.map((w) => t("prot_" + w)).join(" · ")));
+    body.append(tr);
+  }
+  table.append(body);
+  card.append(table);
+  const facts = el("div", "facts");
+  const fact = (label, ts) => { const s = el("span", null, label + " "); s.append(el("b", null, ts ? t("ago", { ago: agoText(Math.max(0, m.time - ts)) }) : t("never"))); facts.append(s); };
+  if (m.image !== null) fact(t("f_image"), m.image);
+  if (m.borg !== null) fact(t("f_borg"), m.borg);
+  if (m.parity !== null) fact(t("f_parity_sync"), m.parity);
+  card.append(facts);
+  $("smap").replaceChildren(card);
+}
+// Short place for the map card (fits a phone): "system", the pool's name, the disk's label (vault-d2).
+function placeShort(m, kind, label) {
+  if (kind === "system") return t("map_on_system");
+  if (kind === "fast" && m.fast) return m.fast;
+  if (kind === "hdd" && (label || m.hdd)) return label || m.hdd;
+  return placeText(kind, label);
+}
+// "system disk", "fast pool", "hard disks (vault-d2)", or the device for anything else.
+function placeText(kind, label) {
+  const k = kind.startsWith("other:") ? "other" : kind;
+  return t("where_" + k, { what: kind.slice(6) }) + (label ? ` (${label})` : "");
 }
 
 // The nightly backups (one card in Resumen, after the system disk): last good copy, what is kept, the database dumps, the check.
@@ -640,7 +689,8 @@ const GROUPED = ["ssh_fail", "ssh_login", "web_fail", "web_login", "smb_fail", "
 const FAILS = ["ct_restarted", "ct_died", "ct_oom", "ct_restart_crit", "ct_restart_crit_fail"];
 const SYS_BAD = ["unclean", "vm_crash", "unit_failed", "ct_restart_crit_fail"];
 // Where "Ver en OMV" goes for each source (OMV routes).
-const SRC_URL = { journal: "/diagnostics/system-logs/logs", docker: "/services/compose/containers",
+// Docker has no OMV page (no OMV Compose plugin): container events have no link.
+const SRC_URL = { journal: "/diagnostics/system-logs/logs",
   libvirt: "/services/kvm/vm", apt: "/system/updatemgmt/updates", zfs: "/storage/zfs/pools" };
 let evData = null, evAt = 0, evDays = 7, evKind = "all", lastContainers = [];
 let hasDocker = true;   // false when Docker is not installed (docker.enabled: false): no containers anywhere
@@ -963,6 +1013,7 @@ async function load() {
       renderPools(d.pools || []);
       renderBulk(d.bulk || null);
       renderOthers(d.others || []);
+      renderMap(await rpc("Omve", "getStorageMap", { lang: LANG }).catch(() => null));
       $("smartfoot").textContent = d.smartAge ? t("smart_foot", { t: d.smartAge }) : t("smart_none");
     }
     if (view === "events") await loadEvents(false);

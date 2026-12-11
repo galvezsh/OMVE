@@ -1,0 +1,6 @@
+# DuckDNS: keeps the public name (<subdomain>.duckdns.org) pointing at the home IP.
+# secrets.env: DUCKDNS_TOKEN=<token from duckdns.org>
+account: {name: omve-duckdns, uid: 2011, groups: []}
+env:
+  SUBDOMAINS: example          # your DuckDNS subdomain(s), comma separated, without .duckdns.org
+secrets: [TOKEN]

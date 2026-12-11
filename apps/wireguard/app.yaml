@@ -1,0 +1,18 @@
+# WireGuard VPN + Pi-hole. WireGuard is the only service open to the Internet (51820/udp on the
+# router). Peer configs stay in config/: restoring that folder keeps every client working.
+# Pi-hole: DNS for the VPN (172.30.53.53) and, set by hand, for home devices (LAN_IP:53).
+# secrets.env: WIREGUARD_PIHOLE_PASSWORD=<Pi-hole admin page password>
+account: {name: omve-wireguard, uid: 2010, groups: []}
+accounts:
+  - {name: omve-pihole, uid: 2012, groups: []}
+folders:
+  - {path: config}
+  - {path: pihole, owner: omve-pihole}
+env:
+  SERVERURL: example.duckdns.org     # the public name of the home (DuckDNS app)
+  PEERS: 4                           # number of clients; keep it a number
+  PEERDNS: 1.1.1.1                   # DNS the clients use (172.30.53.53 = Pi-hole)
+  LAN_IP: 192.168.1.10               # the server's LAN address (Pi-hole listens there)
+  PIHOLE_WEB_PORT: 8053
+  PIHOLE_UPSTREAMS: 1.1.1.1;9.9.9.9
+secrets: [PIHOLE_PASSWORD]
