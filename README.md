@@ -7,8 +7,6 @@
 
 # OMVE — Open Media Virtual Environment
 
-# OMVE — Open Media Virtual Environment
-
 Turns a clean **OpenMediaVault 8** install into a complete, configured and hardened home server
 from one profile folder. Run it again at any time: it only changes what differs from the profile.
 
@@ -20,6 +18,37 @@ from one profile folder. Run it again at any time: it only changes what differs 
   MergerFS + SnapRAID) for disks that ZFS does not suit (SMR).
 - **SpyTower** — its own page inside OMV: health of disks, pools, apps and backups, events and
   e-mail alerts, automatic container updates with roll-back.
+
+## What is new in 0.20, and why
+0.20 is a rewrite from scratch of the 0.18 installer (Bash). In full test runs 0.18 kept failing
+on things outside its control (apt locks, OMV reloading its own services in the middle of a step)
+and once on a silent bug. A home server has to be stable, so the tool was rebuilt to be
+predictable first:
+
+- **Python and a desired-state engine.** Every step checks the server, changes only what differs
+  and checks again. It waits until apt and OMV are idle, retries only temporary failures, stops
+  with an error code that says what to do, and `omve plan` shows every change before it is made.
+  A second run makes 0 changes.
+- **A profile folder instead of one big file** (`server.yaml`, `storage.yaml`, `apps/`, `keys/`,
+  `secrets.env`), checked strictly: all problems are listed at once, before anything changes.
+- **Docker from Docker's own repository, without OMV's Compose plugin**, so OMVE has full control
+  and never fights OMV's configuration. Its data always stays on the system disk.
+- **Safer apps.** Each app runs with its own locked account; a security check refuses privileged
+  containers, extra powers or devices the app did not declare, the host's network, the Docker
+  socket and compose variables that are not set. Passwords live only in `secrets.env`.
+- **The system disk holds everything that is not data, and it is never a USB stick** (no SMART,
+  it wears out). The nightly backup copies the server's own state too, the array's SnapRAID
+  content file is kept on the system disk and on every data disk, a weekly image of the system
+  disk is made, and SpyTower warns in red (by e-mail) when the system disk is wearing out.
+- **A storage map** (`omve status`, SpyTower) checks that every piece is where it should be, so a
+  disk that did not mount is noticed before anything is written in the wrong place.
+- **SpyTower 0.29**: the storage map, red alerts for the system disk, events you can mark as
+  reviewed, GPU use for AMD, NVIDIA and Intel (i915) graphics.
+- **Tested in a virtual machine block by block**, then full runs of three disk layouts, faults
+  injected on purpose (disks unmounted, apps crashing, apt busy) and the growth of the pools.
+
+Coming from 0.18: the old profile file is not read any more; write the new profile folder
+(`profiles/example` is a complete one) on a fresh OMV 8 install.
 
 ## Before you start (by hand)
 1. Install OMV 8 from the official ISO on the system disk, an **SSD, NVMe or hard disk — never a
