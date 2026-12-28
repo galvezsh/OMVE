@@ -29,6 +29,17 @@ if jq -e '.usb and .model == "DataTraveler 3.0" and .size == 61530439680' >/dev/
 else
   echo "FAIL usb-model: $out"; fail=1
 fi
+# A 32-bit counter that went back to zero, completed with attributes 241/242 in units of 65536 sectors.
+check use-wrap '.written_bytes == 6119041734144 and .read_bytes == 39157540806656' ssd-wrap.json 0 null
+wrap() {  # name, jq test, jq change to the sample
+  local out; out=$(record "$(jq "$3" ssd-wrap.json)" 0 null id-wrap /dev/x 1)
+  if jq -e "$2" >/dev/null <<< "$out"; then echo "ok   $1"; else echo "FAIL $1: $out"; fail=1; fi
+}
+attr241='(.ata_smart_attributes.table[] | select(.id == 241) | .raw.value)'
+wrap wrap-late  '.written_bytes == 6119041734144' "$attr241 = 182360"            # the attribute, read one unit earlier
+wrap wrap-lbas  '.written_bytes == 1720995223040' "$attr241 = 3361318795"        # counts sectors: nothing to complete
+wrap wrap-other '.written_bytes == 1720995223040' "$attr241 = 1602"              # another unit (GiB): not used
+wrap wrap-none  '.written_bytes == 1720995223040' "del(.ata_smart_attributes.table[] | select(.id == 241))"
 # A value that the disk does not mark as valid is not shown.
 out=$(record "$(jq '.ata_device_statistics.pages[].table[].flags.valid = false' hdd-devstat.json)" 0 null id-inv /dev/x 1)
 if jq -e '.read_bytes == null and .spin_hours == null' >/dev/null <<< "$out"; then echo "ok   use-invalid"; else echo "FAIL use-invalid: $out"; fail=1; fi

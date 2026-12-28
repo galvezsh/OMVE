@@ -15,7 +15,9 @@ Plugin 0.29.1 → 0.30.0, OMVE 0.20.1 → 0.20.2. Status: built and tested on th
 - NVMe: `data_units_read/written` x 512000 bytes; `controller_busy_time` is in MINUTES.
 - ATA: device statistics (`-l devstat`, already asked for): "Logical Sectors Read/Written" x logical block size, "Spindle Motor
   Power-on Hours"; only when the entry is marked valid.
-- Vendor attributes 241/242/246 are NOT used: the unit changes with the maker (a P3 says 182361 where devstat says 1.72 TB).
+- Some SATA SSDs (seen: P3 2 TB) keep only 32 bits of those counters: back to zero every 2.2 TB, so alone they say 1.7 TB written where it
+  is 6.1. Their attributes 241/242 hold the whole count in units of 65536 sectors (32 MiB), and complete it only when both agree in the
+  bits they share (one unit apart at most). Otherwise the attributes are ignored: their unit changes with the maker.
 
 ## Where
 `usr/sbin/omve-smart` record(): read_bytes, written_bytes, spin_hours, busy_minutes · omve.inc diskInfo(): the same · omve.js: hoursCell(),
@@ -29,3 +31,5 @@ page with the real values, desktop and 390 px · on the real server after the up
 ## Results (2026-12-28)
 tests/run passes. Real readings of the 9 disks through record(), diskInfo() (PHP 8 in a container) and the page: every disk shows its totals; e.g.
 a WD Red 25,209 h, 55.7 TB / 11.3 TB; the BX500 860 GB / 886 GB; an NVMe 391 h, 16 h busy. Pictures at 1400 px and 390 px: nothing cut.
+Corrected the same day: the first version showed the two P3 as 1.8 TB / 1.7 TB (the wrapped counter); with their attributes, 39.2 / 6.1 TB
+and 34.8 / 6.1 TB. Checked with their real numbers in tests/test-smart.sh and by hand, not again in the page.

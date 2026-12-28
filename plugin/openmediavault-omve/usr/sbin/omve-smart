@@ -34,7 +34,15 @@ record() {
     # A value of the ATA device statistics, only when the disk marks it as valid.
     def devstat($n): [($s.ata_device_statistics.pages // [])[] | (.table // [])[]
                       | select(.name == $n and .flags.valid == true) | .value][0];
-    def bytes($n): devstat($n) as $v | if $v == null then null else $v * ($s.logical_block_size // 512) end;
+    # Sectors of a devstat counter. Some SSDs keep only its low 32 bits (back to zero every 2.2 TB) and the whole
+    # count in attribute $id, in units of 65536 sectors: used only when both agree (one unit apart at most, as they
+    # are read one after the other). In any other unit the attribute is ignored.
+    def sectors($n; $id): devstat($n) as $v | attr($id) as $a |
+      if $v == null or $a == null or $v >= 4294967296 then $v
+      else ((($v / 65536 | floor) - $a % 65536 + 65537) % 65536 - 1) as $d |
+        if $d <= 1 and $a + $d >= 0 then ($a + $d) * 65536 + $v % 65536 else $v end
+      end;
+    def bytes($n; $id): sectors($n; $id) as $v | if $v == null then null else $v * ($s.logical_block_size // 512) end;
     ($s.smartctl.messages // []) | map(.string) | join(" ") as $msg |
     if (($rc / 2 | floor) % 2 == 1) and ($msg | test("STANDBY|SLEEP"; "i")) then
       ($prev // {id: $id, dev: $dev, smart: null}) + {asleep: true, dev: $dev}
@@ -53,10 +61,10 @@ record() {
         temp: ($s.temperature.current // null),
         hours: ($s.power_on_time.hours // null),
         # How much it worked: bytes moved since it was made (an NVMe data unit = 512000 bytes), hours with the
-        # motor on (hard disks), minutes busy (NVMe). Vendor attributes 241/242 are no use: each maker, its unit.
-        read_bytes: (if $nv.data_units_read then $nv.data_units_read * 512000 else bytes("Logical Sectors Read") end),
+        # motor on (hard disks), minutes busy (NVMe).
+        read_bytes: (if $nv.data_units_read then $nv.data_units_read * 512000 else bytes("Logical Sectors Read"; 242) end),
         written_bytes: (if $nv.data_units_written then $nv.data_units_written * 512000
-                        else bytes("Logical Sectors Written") end),
+                        else bytes("Logical Sectors Written"; 241) end),
         spin_hours: devstat("Spindle Motor Power-on Hours"),
         busy_minutes: ($nv.controller_busy_time // null),
         passed: (if $smart then $s.smart_status.passed else null end),   # never `// null`: false would vanish
