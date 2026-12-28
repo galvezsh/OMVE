@@ -1,6 +1,6 @@
 [project]
 name = "omve"
-version = "0.20.0"
+version = "0.20.1"
 description = "Turns a fresh OpenMediaVault 8 into a hardened home server from a short profile."
 requires-python = ">=3.13"
 license = "AGPL-3.0-only"

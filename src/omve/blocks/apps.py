@@ -52,7 +52,6 @@ HOST_DIRS = {
     "/home",
 }
 SECRETS_DIR = "secrets"
-STANDARD = ("TZ", "PUID", "PGID", "PGID_MEDIA", "FAST", "HDD", "APP_DIR")
 
 
 # --- the files ---------------------------------------------------------------------------------

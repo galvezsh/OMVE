@@ -111,6 +111,7 @@ class FakeWorld:
     owners: dict[str, tuple[str, str, int]] = field(default_factory=dict)
     acls: set[tuple[str, str]] = field(default_factory=set)
     xfs: dict[str, dict] = field(default_factory=dict)  # byid -> {label, uuid}
+    fix_ok: bool = True  # snapraid fix rebuilds everything
     pending: list[tuple[str, str]] = field(default_factory=list)
     sizes: dict[str, int] = field(default_factory=dict)
     xattrs: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -240,6 +241,8 @@ def _files(w: FakeWorld) -> tuple[dict, set[str]]:
         "set_owner_mode": lambda p, u, g, m: w.owners.__setitem__(str(p), (u, g, m)),
         "has_group_acl": lambda p, g: (str(p), g) in w.acls,
         "set_group_acl": lambda p, g: w.acls.add((str(p), g)),
+        "fix_tree": lambda *a: None,
+        "remove": lambda p: w.files.pop(str(p), None),
         "is_empty_dir": lambda p: None if str(p) not in w.dirs else w.dirs[str(p)] == "empty",
         "files_inside": lambda p: w.dirs.get(str(p)) == "files",
         "remove_empty_tree": lambda p: w.dirs.__setitem__(str(p), "empty"),
@@ -430,6 +433,10 @@ def _omv(w: FakeWorld, calls: list[str]) -> tuple[dict, set[str]]:
             )
             w.dirty = True
             return None
+        if (service, method) == ("SnapRaid", "setRule"):
+            w.confdb.setdefault("conf.service.snapraid.rule", []).append(params | {"uuid": "rule-1"})
+            w.dirty = True
+            return None
         if (service, method) == ("SSH", "get"):
             return dict(w.ssh)
         if (service, method) == ("SSH", "set"):
@@ -476,7 +483,7 @@ def _omv(w: FakeWorld, calls: list[str]) -> tuple[dict, set[str]]:
         "call": call,
         "is_dirty": lambda: w.dirty,
         "apply_changes": apply_changes,
-        "confdb_read": lambda id, uuid=None: w.confdb.get(id),
+        "confdb_read": lambda id, uuid=None, secret=False: w.confdb.get(id),
         "confdb_update": lambda id, obj: w.confdb.__setitem__(id, obj),
         "deploy": lambda *m: None,
         "stage_prepare": stage_prepare,
@@ -574,13 +581,14 @@ def _disks(w: FakeWorld) -> tuple[dict, set[str]]:
             return ""
         return {"TYPE": "xfs", "LABEL": x["label"], "UUID": x["uuid"]}[tag]
 
-    def prepare_xfs(name: str, label: str) -> None:
+    def prepare_xfs(name: str, label: str, uuid: str | None = None) -> None:
         """Partition + mkfs."""
-        w.xfs[name] = {"label": label, "uuid": f"uuid-{label}"}
+        w.xfs[name] = {"label": label, "uuid": uuid or f"uuid-{label}"}
         w.paths.add(f"/dev/disk/by-id/{name}-part1")
         w.disk_state[name] = "data"
 
     impl = {
+        "snapraid_fix": lambda conf, name, logfile: w.fix_ok,
         "by_id": lambda n: w.byid.get(n),
         "system_disk": lambda: w.system_disk,
         "place_of": lambda path: w.places.get(path),
@@ -768,7 +776,7 @@ def _zfs(w: FakeWorld) -> tuple[dict, set[str]]:
         }
         mount(pool, mp)
 
-    def import_pool(pool: str) -> None:
+    def import_pool(pool: str, pool_id: str) -> None:
         """Import a pool offered by the scan."""
         w.pools[pool] = w.importable.pop(pool)
         mount(pool, w.pools[pool]["mountpoint"])
@@ -797,7 +805,7 @@ def _zfs(w: FakeWorld) -> tuple[dict, set[str]]:
 
     impl = {
         "pool_exists": lambda p: p in w.pools,
-        "importable": lambda p: p in w.importable,
+        "importable": lambda p, names: "123" if p in w.importable else "",
         "import_pool": import_pool,
         "create_pool": create_pool,
         "add_vdevs": lambda p, v: w.pools[p]["vdevs"].extend(v),

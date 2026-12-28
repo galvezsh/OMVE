@@ -1,5 +1,6 @@
 """errors.py: stable codes, redaction in messages, wrapping."""
 
+import json
 import re
 import unittest
 from pathlib import Path
@@ -123,6 +124,13 @@ class RedactTest(unittest.TestCase):
         add_secret("ab")
         add_secret(None)
         self.assertEqual(redact("x topsecret ab"), "x *** ab")
+
+    def test_json_form(self) -> None:
+        """A secret with quotes or accents is masked as JSON writes it too."""
+        add_secret('una "frase" con ñ')
+        for ascii_only in (True, False):
+            line = json.dumps({"passphrase": 'una "frase" con ñ'}, ensure_ascii=ascii_only)
+            self.assertEqual(redact(line), '{"passphrase": "***"}')
 
 
 if __name__ == "__main__":

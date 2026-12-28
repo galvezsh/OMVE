@@ -1,5 +1,5 @@
 # Block: storage — array tier (hdd type: array) (F5)
-Reference (0.18): `git show main:lib/array.sh` (all functions), `main:lib/storage.sh`
+Reference (0.18): `git show 8d6dc27:lib/array.sh` (all functions), `8d6dc27:lib/storage.sh`
 (share_setup). Plugins: openmediavault-mergerfs (mergerfs 2.42.0 at 2026-12), openmediavault-snapraid.
 Layout: one XFS per disk, label `<name>-dN` (data) / `<name>-pN` (parity); OMV mounts them at
 /srv/dev-disk-by-uuid-<fsuuid>; MergerFS pool /srv/mergerfs/<name>; OMVE bind-mounts it at the
@@ -20,7 +20,9 @@ array mountpoint (e.g. /mnt/bulk); SnapRAID config /etc/snapraid/<name>.conf (`s
 | 10 | array.bind | /etc/systemd/system/<escaped mp>.mount equals the unit below, enabled, mp mounted | guard (storage.md) on the empty mp; write unit; daemon-reload; enable; restart | unit: `[Unit] Description=OMVE array <name> at <mp>` / `Requires=<srv-mergerfs-<name>.mount>` / `After=` same / `[Mount] What=/srv/mergerfs/<name> Where=<mp> Type=none Options=bind` / `[Install] WantedBy=local-fs.target` (unit names via `systemd-escape -p --suffix=mount`) |
 | 11 | array.info | /etc/omve/array.json equals `{name, mountpoint, pool: "/srv/mergerfs/<name>", conf: "/etc/snapraid/<name>.conf", disks: [{label, role: data|parity, id: <byid>, dir}]}` | json_write_if_changed (0644) | SpyTower + banner read it |
 | 12 | array.folder:<path> | on EVERY data disk dir: folder + subfolders exist with owner/mode/ACL | as storage.owner (mkdir, chown, chmod, setfacl) | epmfs needs the folder on every disk |
-| 13 | array.backups | folder `backups/` on `backups.disk` (default the first data disk; 0700 root) and share `backups` → mntent of that disk, reldirpath `backups/` | storage.share steps with that mntent | system image + Borg repo stay on one disk, outside MergerFS, covered by SnapRAID parity. Choose a disk with room: the first data disk may already be full of media |
+| 13 | array.backups | folder `backups/` on `backups.disk` (default the first data disk; 0700 root) and share `backups` → mntent of that disk, reldirpath `backups/` | storage.share steps with that mntent | system image + Borg repo stay on one disk, outside MergerFS, left out of the parity (step 15). Choose a disk with room: the first data disk may already be full of media |
+| 15 | array.parity-skip (runs after 8) | `conf.service.snapraid.rule` has an exclude `/backups/` | `SnapRaid.setRule {rule1: "/backups/", prepend: false, rtype: 0}` | the backups change every night: inside the parity they would spoil the rebuild of a dead disk (specs/review-2026-12-22.md, R7) |
+| 16 | array.rebuild (last) | /etc/omve/array-rebuild.json absent | `snapraid fix -d <disk>` per replaced disk, then owner/modes/ACL | replacing a disk: specs/review-2026-12-22.md, R6; codes E-ARRAY-GONE, E-ARRAY-REBUILD |
 | 14 | array.share:<name> | share → mntent of the MergerFS pool (`conf.service.mergerfs.pool` .mntentref), reldirpath `<path>/` | storage.share + privs + smb-share steps | |
 | 15 | array.apply-shares | Config.isDirty false | apply_changes | |
 

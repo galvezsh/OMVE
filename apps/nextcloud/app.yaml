@@ -3,9 +3,11 @@
 # secrets.env: NEXTCLOUD_DB_PASSWORD=…, NEXTCLOUD_REDIS_PASSWORD=… (secret files: not even
 # `docker inspect` shows them). First start: open https://<server>:NEXTCLOUD_PORT, choose
 # PostgreSQL, host nextcloud-db, user and database nextcloud, the DB password above. Then Redis:
-#   docker exec nextcloud occ config:system:set redis host --value=nextcloud-redis
-#   docker exec nextcloud occ config:system:set redis password --value='<redis password>'
-#   docker exec nextcloud occ config:system:set memcache.locking --value='\\OC\\Memcache\\Redis'
+#   occ() { docker exec -u abc nextcloud php /app/www/public/occ "$@"; }   # in the app's folder, as root
+#   occ config:system:set redis host --value=nextcloud-redis
+#   occ config:system:set redis password --value="$(cat secrets/redis_password)"
+#   occ config:system:set memcache.locking --value='\OC\Memcache\Redis'
+# (the image's own `occ` goes through a second shell: it breaks values with spaces, $, " or \).
 account: {name: omve-nextcloud, uid: 2001, groups: []}
 accounts:
   - {name: omve-nextcloud-db, uid: 2002, groups: []}

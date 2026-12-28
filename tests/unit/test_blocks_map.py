@@ -60,7 +60,7 @@ class ExpectedTest(unittest.TestCase):
         self.assertEqual(ex["snapraid-content"], ["system", "hdd", "hdd"])
         items = {i["id"]: i for i in doc["items"]}
         self.assertEqual(items["backups"]["paths"][0]["label"], "bulk-d2")
-        self.assertEqual(items["backups"]["protection"], ["parity1"])
+        self.assertEqual(items["backups"]["protection"], ["none"])  # out of the parity
         self.assertEqual(items["borg-repo"]["protection"], ["none"])
         self.assertEqual(items["apps"]["protection"], ["mirror", "borg"])
         self.assertEqual(items["omve-state"]["protection"], ["image", "borg"])

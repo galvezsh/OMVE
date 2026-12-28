@@ -1,5 +1,5 @@
 # Block: backup and the nightly job (F9)
-Reference (0.18): `git show main:lib/backup.sh`, `main:sbin/omve-nightly` (port to nightly.py
+Reference (0.18): `git show 8d6dc27:lib/backup.sh`, `8d6dc27:sbin/omve-nightly` (port to nightly.py
 step by step; that file is the authority for every detail below; keep the JSON keys exactly:
 SpyTower reads them).
 
@@ -15,7 +15,7 @@ SpyTower reads them).
 | 6 | backup.conf | /etc/omve/nightly.json equals (below) | json_write_if_changed 0644 | |
 | 7 | backup.timer | /etc/systemd/system/omve-nightly.service = `[Unit] Description=OMVE: nightly backups and parity` / `After=zfs-mount.service docker.service` / `[Service] Type=oneshot` / `ExecStart=/usr/local/sbin/omve nightly run` / `Nice=10` / `IOSchedulingClass=idle`; .timer = `OnCalendar=*-*-* <backup.time>:00`, `Persistent=true`, WantedBy timers.target; timer enabled + active | write, daemon-reload, enable, restart timer | |
 Backed up: the whole fast pool (apps, their data, databases dumps, folders on fast) except `skip`.
-nightly.json: `{backup: {enabled, repo, pools: [<fast pool>], skip: [<F>/vms, datasets/folders with backup: false], exclude: backup.exclude, keep: {daily, weekly, monthly}, check_day, dumps: "<F mp>/omve/dumps", cache: "/var/cache/omve/borg" (system disk; /var/cache/omve 0700 root, step backup.cache), system: ["/etc/omve", "/var/lib/omve", "/etc/openmediavault"] ([] when backup is off: copied by create() as read-only binds at TREE/system<path>, a failed bind = warning; borg paths = pools + `system`; `pp:system/etc/omve/backup.pass` excluded)}, parity: {enabled: <array>, name, conf: "/etc/snapraid/<name>.conf", delete_threshold, scrub: {percent, older_days, weekday}, ignore: "backups/borg/"}}`.
+nightly.json: `{backup: {enabled, repo, pools: [<fast pool>], skip: [<F>/vms, datasets/folders with backup: false], exclude: backup.exclude, keep: {daily, weekly, monthly}, check_day, dumps: "<F mp>/omve/dumps", cache: "/var/cache/omve/borg" (system disk; /var/cache/omve 0700 root, step backup.cache), system: ["/etc/omve", "/var/lib/omve", "/etc/openmediavault"] ([] when backup is off: copied by create() as read-only binds at TREE/system<path>, a failed bind = warning; borg paths = pools + `system`; `pp:system/etc/omve/backup.pass` excluded)}, parity: {enabled: <array>, name, conf: "/etc/snapraid/<name>.conf", delete_threshold, scrub: {percent, older_days, weekday}, ignore: "backups/"}}`.
 
 ## nightly.py (`omve nightly run|status`; lock /run/omve-nightly.lock; status file /var/lib/omve/nightly.json 0600)
 Order (each step records its own result; a failed step does not stop later independent ones):

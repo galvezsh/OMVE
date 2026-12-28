@@ -13,7 +13,7 @@ from unittest import mock
 from omve import errors
 from omve.errors import CommandError, OmveError, RpcError, Transient
 from omve.redact import clear_secrets
-from omve.system import apt, files, omv
+from omve.system import apt, disks, files, omv, zfs
 from omve.system.proc import Result
 
 ME = getpass.getuser()
@@ -87,6 +87,94 @@ class FilesTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, errors.E_FILE)
 
 
+SCAN = """  pool: flash
+    id: 111
+ state: ONLINE
+status: The pool was last accessed by another system.
+config:
+
+\tflash                 ONLINE
+\t  mirror-0            ONLINE
+\t    nvme-OTHER_1      ONLINE
+\t    nvme-OTHER_2      ONLINE
+
+  pool: flash
+    id: 222
+ state: DEGRADED
+config:
+
+\tflash                 DEGRADED
+\t  mirror-0            DEGRADED
+\t    nvme-OURS_1       ONLINE
+\t    1234567890        UNAVAIL
+"""
+
+
+class ZfsTest(unittest.TestCase):
+    """zfs.py: which pool is ours."""
+
+    def test_importable_by_its_disks(self) -> None:
+        """Two pools with our name: only the one on the profile's disks, by id and with -f."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for n in ("nvme-OTHER_1", "nvme-OTHER_2", "nvme-OURS_1", "nvme-OURS_2"):
+                (Path(tmp) / n).write_text("")
+            result = mock.Mock(out=SCAN)
+            with (
+                mock.patch.object(zfs.disks_mod, "BY_ID", Path(tmp).resolve()),
+                mock.patch.object(zfs.disks_mod, "parent_disk", lambda dev: dev),
+                mock.patch.object(zfs.proc, "run", return_value=result) as run,
+            ):
+                self.assertEqual(zfs.importable("flash", ["nvme-OURS_1", "nvme-OURS_2"]), "222")
+                self.assertEqual(zfs.importable("tank", ["nvme-OURS_1"]), "")
+                self.assertEqual(zfs.importable("flash", ["ata-X"]), "")
+                zfs.import_pool("flash", "222")
+                self.assertEqual(run.call_args.args[0][:3], ["zpool", "import", "-f"])
+                self.assertEqual(run.call_args.args[0][-2:], ["222", "flash"])
+
+
+class DisksTest(unittest.TestCase):
+    """disks.py with a fake proc.run: what runs, in which order."""
+
+    def setUp(self) -> None:
+        """Every command is noted; lsblk answers a disk with two old partitions."""
+        self.ran: list[str] = []
+
+        def run(argv, **kw) -> Result:
+            """Note the command; labelclear fails (no ZFS label), as on a clean disk."""
+            self.ran.append(" ".join(argv))
+            rc = 1 if argv[:2] == ["zpool", "labelclear"] else 0
+            if rc and kw.get("check", True):
+                raise CommandError(tuple(argv), rc, "no label")
+            out = "/dev/sdx\n/dev/sdx1\n/dev/sdx9\n" if argv[0] == "lsblk" else ""
+            return Result(tuple(argv), rc, out, "")
+
+        fakes = {"proc.run": run, "by_id": lambda n: "/dev/sdx", "os.path.exists": lambda p: True}
+        for name, value in fakes.items():
+            patch = mock.patch(f"omve.system.disks.{name}", value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_prepare_xfs_forgets_old_zfs(self) -> None:
+        """R1: old ZFS labels go from the disk, its old partitions and the new one, before mkfs."""
+        disks.prepare_xfs("ata-X", "bulk-p1")
+        new = "/dev/disk/by-id/ata-X-part1"
+        mkfs = f"mkfs.xfs -f -q -L bulk-p1 {new}"
+        for dev in ("/dev/sdx9", "/dev/sdx1", "/dev/sdx", new):
+            i = self.ran.index(f"zpool labelclear -f {dev}")
+            self.assertEqual(self.ran[i + 1], f"wipefs -a {dev}")
+        self.assertLess(self.ran.index("wipefs -a /dev/sdx"), self.ran.index("sgdisk --zap-all /dev/sdx"))
+        self.assertGreater(self.ran.index(f"wipefs -a {new}"), self.ran.index("partprobe /dev/sdx"))
+        self.assertLess(self.ran.index(f"wipefs -a {new}"), self.ran.index(mkfs))
+
+    def test_wipe_every_partition(self) -> None:
+        """The partitions first, the disk last."""
+        disks.wipe("ata-X")
+        self.assertEqual(
+            [c for c in self.ran if c.startswith("wipefs")],
+            ["wipefs -a /dev/sdx9", "wipefs -a /dev/sdx1", "wipefs -a /dev/sdx"],
+        )
+
+
 class FakeRpcError(Exception):
     """Stand-in for openmediavault.rpc.RpcException."""
 
@@ -109,6 +197,24 @@ class FakeRpc:
             print({"response": None, "error": str(answer)})
             raise answer
         return answer
+
+
+class TreeTest(unittest.TestCase):
+    """files.fix_tree on a real folder (no ACL: the owner stays)."""
+
+    def test_modes_of_folders_and_files(self) -> None:
+        """Folders take the mode, files the mode without x and setgid; the ACL goes before chmod."""
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp) / "media"
+            (top / "a b").mkdir(parents=True)
+            (top / "a b" / "x.mkv").write_text("1")
+            files.fix_tree(top, ME, MYGROUP, 0o2770, None)
+            self.assertEqual(stat.S_IMODE((top / "a b").stat().st_mode), 0o2770)
+            self.assertEqual(stat.S_IMODE((top / "a b" / "x.mkv").stat().st_mode), 0o660)
+        with mock.patch("omve.system.proc.run") as run:
+            files.fix_tree("/x", "root", "g", 0o2770, "g")
+        words = [next(w for w in ("chown", "setfacl", "chmod") if w in c.args[0]) for c in run.call_args_list]
+        self.assertEqual(words, ["chown", "setfacl", "setfacl", "chmod", "chmod"])
 
 
 class OmvTest(unittest.TestCase):
@@ -160,6 +266,17 @@ class OmvTest(unittest.TestCase):
             omv.call("UserMgmt", "setUser", {"password": "hunter2-long"}, secret=True)
         logged = " ".join(str(c.args[0]) for c in logw.call_args_list)
         self.assertNotIn("hunter2-long", logged + str(cm.exception))
+
+    def test_answers_with_passwords_not_logged(self) -> None:
+        """secret=True on a reader (mail settings, Borg repository): the answer is not logged."""
+        self.use({("EmailNotification", "get"): {"password": "hunter2-long"}})
+        done = mock.Mock(out='[{"passphrase": "hunter2-long"}]')
+        run_patch = mock.patch.object(omv.proc, "run", return_value=done)
+        with mock.patch("omve.log.write") as logw, run_patch as run:
+            self.assertEqual(omv.call("EmailNotification", "get", secret=True)["password"], "hunter2-long")
+            self.assertEqual(omv.confdb_read("x", secret=True)[0]["passphrase"], "hunter2-long")
+        self.assertNotIn("hunter2-long", " ".join(str(c.args[0]) for c in logw.call_args_list))
+        self.assertTrue(run.call_args.kwargs["secret"])
 
     def test_apply_changes(self) -> None:
         """applyChanges then isDirty false; still dirty = Transient (the runner retries)."""

@@ -204,6 +204,26 @@ def set_group_acl(path: Path | str, group: str) -> None:
     )
 
 
+def fix_tree(path: Path | str, user: str, group: str, mode: int, acl: str | None) -> None:
+    """Owner, modes (files: mode without x and setgid) and optional group ACL of a whole tree."""
+    from omve.system import proc
+
+    top = str(path)
+    proc.run(["chown", "-R", "--no-dereference", f"{user}:{group}", top], timeout=86400)
+    find = ["find", top, "-type"]
+    if acl:  # before the modes: on a file with an ACL, chmod sets what the ACL may give
+        proc.run(["setfacl", "-R", "-m", f"g:{acl}:rwX", top], timeout=86400)
+        default = f"u::rwx,g::rwx,g:{acl}:rwx,o::---"
+        proc.run([*find, "d", "-exec", "setfacl", "-d", "-m", default, "{}", "+"], timeout=86400)
+    proc.run([*find, "d", "-exec", "chmod", f"{mode:o}", "{}", "+"], timeout=86400)
+    proc.run([*find, "f", "-exec", "chmod", f"{mode & 0o666:o}", "{}", "+"], timeout=86400)
+
+
+def remove(path: Path | str) -> None:
+    """Delete a file if it is there."""
+    Path(path).unlink(missing_ok=True)
+
+
 def is_empty_dir(path: Path | str) -> bool | None:
     """True for an empty folder, False when it holds anything, None when missing."""
     p = Path(path)

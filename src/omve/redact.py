@@ -1,14 +1,17 @@
 """Known secret values and their redaction (used by log, errors and system/proc)."""
 
+import json
+
 MIN_LEN = 4
 MASK = "***"
 _known: set[str] = set()
 
 
 def add_secret(value: str | None) -> None:
-    """Remember a secret value so it is masked everywhere from now on (short values are ignored)."""
+    """Remember a secret value so it is masked everywhere from now on (short values are ignored),
+    also as JSON writes it (\\" and \\u00f1), since OMV's answers are logged as JSON."""
     if value and len(value) >= MIN_LEN:
-        _known.add(value)
+        _known.update((value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]))
 
 
 def clear_secrets() -> None:

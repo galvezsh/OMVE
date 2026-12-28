@@ -1,5 +1,5 @@
 # Block: access (F3) — accounts, SSH, lockout, banner
-Reference (0.18): `git show main:lib/identity.sh`, `main:lib/ssh.sh`, `main:lib/banner.sh`.
+Reference (0.18): `git show 8d6dc27:lib/identity.sh`, `8d6dc27:lib/ssh.sh`, `8d6dc27:lib/banner.sh`.
 All OMV-managed accounts go through OMV RPC (UserMgmt); service accounts with useradd (OMV must
 not list them as login users). Passwords: secrets.env or asked (ui.ask_password) only when the
 account does not exist yet; ≥ 10 chars; passed to RPC with secret=True.
@@ -24,7 +24,7 @@ a name that exists with another id, or an id owned by another name → E-ID-CONF
 | 12 | access.sshd-defaults | /etc/default/openmediavault has the block `# >>> omve` … `# <<< omve` with OMV_SSHD_X11FORWARDING="no", OMV_SSHD_ALLOWGROUPS="_ssh", OMV_SSHD_LOGINGRACETIME="30"; and /srv/pillar/omv/default.sls has `SSHD_X11FORWARDING: no` | rewrite the block; `omv-salt stage run prepare` | prepare stage renders the defaults into the pillar |
 | 13 | access.admin-keys | every valid key of keys/*.pub is in the admin's OMV sshpubkeys (compare key bodies, field 2) | merge (keep existing) and `UserMgmt.setUser` with all user fields from getUser + new sshpubkeys | validate each key with `ssh-keygen -l -f <tmpfile>`; RFC4716 → `ssh-keygen -i -f`; invalid key → warning |
 | 14 | access.ssh | `SSH.get` matches: enable true, port, passwordauthentication = not confirmed, pubkeyauthentication true, permitrootlogin false, tcpforwarding false, compression false, extraoptions = "MaxAuthTries 3" (+ "\nAuthenticationMethods publickey" when confirmed) | `SSH.set {…}`; apply_changes; `sshd -t` | see confirmation flow below |
-| 15 | access.banner | files of the login banner equal | install /etc/xdg/fastfetch/config.jsonc (language words), /etc/profile.d/omve-banner.sh, /usr/local/lib/omve/banner-info, /usr/local/lib/omve/logo.txt; /etc/omve/language | port from main:lib/banner.sh into files/banner/ (static) + a small renderer for the language words; keep exact layout (tested with fastfetch 2.40, logo 26x32 px = 16 lines + 1 padding) |
+| 15 | access.banner | files of the login banner equal | install /etc/xdg/fastfetch/config.jsonc (language words), /etc/profile.d/omve-banner.sh, /usr/local/lib/omve/banner-info, /usr/local/lib/omve/logo.txt; /etc/omve/language | port from 8d6dc27:lib/banner.sh into files/banner/ (static) + a small renderer for the language words; keep exact layout (tested with fastfetch 2.40, logo 26x32 px = 16 lines + 1 padding) |
 
 ## SSH key confirmation (anti-lockout)
 - state.ssh_keys_confirmed false → passwords stay ON. If the admin has ≥ 1 key: print

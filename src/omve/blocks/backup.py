@@ -155,7 +155,7 @@ def _share_uuid(ctx: Ctx) -> str | None:
 def _omv_repo_check(ctx: Ctx) -> Change | None:
     """OMV's Borg plugin knows the repository (to browse and restore from the web UI)."""
     sf = _share_uuid(ctx)
-    repos = ctx.sys.omv.confdb_read("conf.service.borgbackup.repo") or []
+    repos = ctx.sys.omv.confdb_read("conf.service.borgbackup.repo", secret=True) or []
     if sf and any(r.get("sharedfolderref") == sf for r in repos):
         return None
     return Change("OMV's Borg plugin knows the repository")
@@ -260,7 +260,7 @@ def nightly_conf(ctx: Ctx) -> dict:
                 "older_days": h.scrub.older_days,
                 "weekday": h.scrub.weekday,
             },
-            "ignore": "backups/borg/",
+            "ignore": "backups/",
         }
     return out
 

@@ -25,7 +25,7 @@ CONF = {
         "conf": "/etc/snapraid/bulk.conf",
         "delete_threshold": 50,
         "scrub": {"percent": 12, "older_days": 10, "weekday": "sun"},
-        "ignore": "backups/borg/",
+        "ignore": "backups/",
     },
 }
 DIFF = "remove backups/borg/data/1\nremove media/a.mkv\n       3 added\n       1 removed\n"
@@ -123,7 +123,7 @@ class NightlyTest(unittest.TestCase):
         return ops.files["/status"], borg
 
     def test_full_run(self) -> None:
-        """Dumps, backup, prune, parity sync (deletions in backups/borg ignored), check; running false."""
+        """Dumps, backup, prune, parity sync (deletions in backups/ ignored), check; running false."""
         ops = FakeOps()
         st, borg = self.run_once(ops)
         self.assertFalse(st["running"])
@@ -153,6 +153,16 @@ class NightlyTest(unittest.TestCase):
         self.assertEqual(ops.mails, ["mail_parity_held"])
         self.assertNotIn("check", st["backup"])  # not check day
         self.assertFalse([x for x in ops.log if x.startswith("snapraid scrub")])  # not the scrub weekday
+
+    def test_replaced_disk_waits_for_its_files(self) -> None:
+        """While a replaced disk is not rebuilt the parity is not touched (it holds those files)."""
+        ops = FakeOps()
+        ops.files[nightly.REBUILD] = {"disks": [{"label": "bulk-d1", "role": "data"}]}
+        st, _ = self.run_once(ops)
+        self.assertEqual(st["parity"]["result"], "failed")
+        self.assertFalse([x for x in ops.log if x in ("snapraid diff", "snapraid sync")])
+        self.assertFalse([x for x in ops.log if x.startswith("snapraid scrub")])
+        self.assertEqual(st["backup"]["result"], "ok")
 
     def test_broken_step_does_not_stop_the_others(self) -> None:
         """An exception in the parity step: recorded as failed, the backup check still runs."""

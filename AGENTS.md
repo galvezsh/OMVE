@@ -5,7 +5,8 @@ short profile (NAS + Docker apps + KVM on ZFS, optional hard-disk array), plus S
 OMV plugin (dashboard, alerts, image updates). Runs on the server as root.
 `main` = the Python rewrite (0.20, squash of the local branch `rebuild`, never pushed: its old
 commits hold private data). Old Bash 0.18 for reference only: `git show 8d6dc27:lib/<file>.sh`.
-Design: specs/rebuild/; state: CONTEXT.md. Licence AGPL-3.0-only (LICENSE).
+Design: specs/rebuild/ (installer), specs/spytower-*, specs/block-7-dashboard and
+specs/version-array-acks (SpyTower); state: CONTEXT.md. Licence AGPL-3.0-only (LICENSE).
 
 ## Architecture (details: specs/rebuild/core.md)
 Core library + thin CLI, desired-state engine: every step is check → apply → verify.

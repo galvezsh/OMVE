@@ -37,6 +37,7 @@ group omve-media), `PUID_<X>` for each extra account (`omve-nextcloud-db` → `P
 ## Traps
 - filebrowser/filebrowser was archived on 2026-09-01: FileBrowser Quantum is used instead; it
   needs a writable cacheDir (tmpfs here) and sets the admin password at every start.
-- linuxserver `occ` eats backslashes: write `'\\OC\\Memcache\\APCu'`.
+- linuxserver `occ` goes through a second shell, which breaks values with spaces, `$`, `"`, `#` or `\`:
+  call `docker exec -u abc nextcloud php /app/www/public/occ …` instead (apps/nextcloud/app.yaml).
 - Plex CPU limit must not exceed the server's CPUs (`CPUS`).
 - Nextcloud: one major version per update (restoring 32.x on 35.x needs 33 and 34 first).

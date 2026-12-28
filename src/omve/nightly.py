@@ -19,6 +19,7 @@ from omve.system.borg import PASS_FILE
 CONF = "/etc/omve/nightly.json"
 STATUS = "/var/lib/omve/nightly.json"
 PARITY_PUBLIC = "/var/lib/omve/parity-state.json"
+REBUILD = "/etc/omve/array-rebuild.json"  # written by the array steps while a disk is being replaced
 LOCK = "/run/omve-nightly.lock"
 
 
@@ -195,6 +196,10 @@ class Nightly:
     def parity(self) -> None:
         """snapraid diff; hold the sync when too many files were deleted; else sync."""
         o, cf = self.ops, self.p("conf")
+        if o.read_json(REBUILD):
+            self.put("parity", result="failed", error="a replaced disk is not rebuilt", last_run=o.now())
+            o.say("Parity: NOT synced: a replaced disk is not rebuilt yet (sudo omve apply)")
+            return
         r = o.snapraid(cf, "diff")
         out = r.out + r.err
         if r.rc == 1:
@@ -234,6 +239,8 @@ class Nightly:
     def scrub(self) -> None:
         """Scrub part of the array on its weekday, then record the array's status."""
         o, cf, s = self.ops, self.p("conf"), self.p("scrub")
+        if o.read_json(REBUILD):
+            return  # nothing to check until the replaced disk is rebuilt
         if s["percent"] > 0 and (o.today()[1] == s["weekday"] or _env("OMVE_NIGHTLY_SCRUB")):
             r = o.snapraid(cf, "scrub", "-p", str(s["percent"]), "-o", str(s["older_days"]))
             ok = r.rc == 0

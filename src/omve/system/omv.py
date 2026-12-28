@@ -57,10 +57,11 @@ def call(service: str, method: str, params: Any = None, *, secret: bool = False)
     return result
 
 
-def confdb_read(id: str, uuid: str | None = None) -> Any:
-    """Read OMV's configuration database: omv-confdbadm read [--uuid U] ID -> JSON."""
+def confdb_read(id: str, uuid: str | None = None, *, secret: bool = False) -> Any:
+    """Read OMV's configuration database: omv-confdbadm read [--uuid U] ID -> JSON (secret: the
+    answer holds a password, so it is not logged)."""
     argv = ["omv-confdbadm", "read", *(["--uuid", uuid] if uuid else []), id]
-    return json.loads(proc.run(argv).out or "null")
+    return json.loads(proc.run(argv, secret=secret).out or "null")
 
 
 def is_dirty() -> bool:

@@ -2,13 +2,16 @@
 folders on every data disk, backups on one disk (specs/rebuild/blocks/4-array.md). Part of the
 storage block. Reused disks are never formatted; wiping needs wipe: true + the typed array name."""
 
+import json
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 
 from omve.engine.step import Change, Ctx, Step
 from omve.errors import (
+    E_ARRAY_GONE,
     E_ARRAY_PARITY,
+    E_ARRAY_REBUILD,
     E_ARRAY_ROLE,
     E_DISK_BUSY,
     E_DISK_MISSING,
@@ -20,7 +23,10 @@ from omve.system.omv import NEW_UUID
 
 PACKAGES = ("openmediavault-mergerfs", "openmediavault-snapraid", "xfsprogs", "gdisk")
 MERGERFS_OPTIONS = "cache.files=off,dropcacheonclose=true,category.search=ff"
+PARITY_SKIPS = "/backups/"  # changes every night: see _skip_check
 ARRAY_JSON = "/etc/omve/array.json"
+REBUILD_JSON = "/etc/omve/array-rebuild.json"  # replaced disks still to fill from the parity
+OMV_DIR = "/srv/dev-disk-by-uuid-"
 
 
 @dataclass(frozen=True)
@@ -108,6 +114,104 @@ def next_labels(ctx: Ctx, todo: list[Disk]) -> dict[str, str]:
     return out
 
 
+# --- a disk that replaces a dead one ------------------------------------------------------------
+def gone(ctx: Ctx) -> list[dict]:
+    """Disks of the last apply (array.json) whose label no profile disk carries now: they left the
+    profile, or came back empty: [{label, role, id, dir}]."""
+    text = ctx.sys.files.read_text(ARRAY_JSON)
+    info = json.loads(text) if text else {}
+    if info.get("name") != hdd(ctx).name:
+        return []
+    labels = {label(ctx, d) for d in disks(ctx)}
+    return [
+        x
+        for x in info.get("disks", [])
+        if x["label"] not in labels and (x.get("dir") or "").startswith(OMV_DIR)
+    ]
+
+
+def replacements(ctx: Ctx, todo: list[Disk]) -> dict[str, dict]:
+    """New disk -> the disk it replaces, by role. The new one takes the label and the filesystem UUID
+    of the old one, so OMV, MergerFS and SnapRAID need no change."""
+    old = gone(ctx)
+    out: dict[str, dict] = {}
+    for d in sorted(todo, key=lambda d: d.byid not in {x["id"] for x in old}):  # itself, emptied, first
+        same = [x for x in old if x["role"] == d.role]
+        x = next((x for x in same if x["id"] == d.byid), same[0] if same else None)
+        if x is None:
+            continue
+        if x["id"] != d.byid and ctx.sys.disks.by_id(x["id"]) is not None:
+            raise OmveError(
+                E_ARRAY_GONE,
+                f"{x['id']} ({x['label']}) left the profile but is still connected",
+                "to replace it, turn the server off and take it out; to add a disk, keep it in the profile",
+            )
+        old.remove(x)
+        out[d.byid] = x
+    for x in old:
+        if ctx.sys.disks.by_id(x["id"]) is None and _in_use(ctx, x):
+            raise OmveError(
+                E_ARRAY_GONE,
+                f"{x['id']} ({x['label']}) is not in the profile nor connected, but the array needs it",
+                "put its replacement in the profile (README: Replacing a disk of the array)",
+            )
+    return out
+
+
+def _in_use(ctx: Ctx, x: dict) -> bool:
+    """True when MergerFS or SnapRAID still uses the folder of a disk that is gone."""
+    drives = plugin_list(ctx, "conf.service.snapraid.drive", "openmediavault-snapraid")
+    branches = ((mergerfs_pool(ctx) or {}).get("paths") or "").split(":")
+    return x["dir"] in branches or x["dir"] in {d.get("path") for d in drives}
+
+
+def rebuild_list(ctx: Ctx) -> list[dict]:
+    """Replaced disks still to fill: [{label, role}], data disks first."""
+    text = ctx.sys.files.read_text(REBUILD_JSON)
+    return sorted(json.loads(text)["disks"] if text else [], key=lambda x: (x["role"], x["label"]))
+
+
+def _set_rebuild_list(ctx: Ctx, items: list[dict]) -> None:
+    """Store the list; the file goes away with the last disk."""
+    if items:
+        ctx.sys.files.ensure_dir("/etc/omve")
+        ctx.sys.files.write_if_changed(REBUILD_JSON, json.dumps({"disks": items}, indent=2) + "\n")
+    else:
+        ctx.sys.files.remove(REBUILD_JSON)
+
+
+def _rebuild_check(ctx: Ctx) -> Change | None:
+    """No replaced disk is waiting for its content."""
+    names = [x["label"] for x in rebuild_list(ctx)]
+    if not names:
+        return None
+    return Change(f"rebuild {', '.join(names)} from the other disks (HOURS: leave the server on)")
+
+
+def _rebuild_apply(ctx: Ctx) -> None:
+    """snapraid fix, disk by disk; then the owner and the ACL, which SnapRAID does not keep."""
+    for x in rebuild_list(ctx):
+        num = label_re(ctx).match(x["label"]).group(2)  # type: ignore[union-attr]
+        parity = "parity" if num == "1" else f"{num}-parity"
+        name = x["label"] if x["role"] == "data" else parity
+        logfile = f"/var/log/omve/rebuild-{x['label']}.log"
+        whole = ctx.sys.disks.snapraid_fix(snapraid_conf(ctx), name, logfile)
+        if x["role"] == "data":
+            for f in ctx.profile.storage.folders:
+                if f.on == "hdd":
+                    base = next(disk_dir(ctx, d) for d in disks(ctx) if label(ctx, d) == x["label"])
+                    o = f.owner
+                    acl = o.group if o.acl else None
+                    ctx.sys.files.fix_tree(f"{base}/{f.path}", o.user, o.group, int(o.mode, 8), acl)
+        if not whole:
+            raise OmveError(
+                E_ARRAY_REBUILD,
+                f"{x['label']}: some files could not be rebuilt (list: {logfile})",
+                f"what could be saved is in place; to go on without the rest: rm {REBUILD_JSON}",
+            )
+        _set_rebuild_list(ctx, [y for y in rebuild_list(ctx) if y["label"] != x["label"]])
+
+
 # --- steps 1-3: packages, parity size, disks --------------------------------------------------
 def _packages_check(ctx: Ctx) -> Change | None:
     """MergerFS and SnapRAID plugins and the disk tools."""
@@ -138,9 +242,10 @@ def _parity_check(ctx: Ctx) -> Change | None:
 def _disks_check(ctx: Ctx) -> Change | None:
     """Every disk has its labelled XFS; disks with data need wipe: true and the typed name."""
     todo = unprepared(ctx)
+    old = replacements(ctx, [d for d, _ in todo])
     if not todo:
         return None
-    labs = next_labels(ctx, [d for d, _ in todo])
+    labs = _labels_for(ctx, [d for d, _ in todo], old)
     dirty = [d.byid for d, st in todo if st == "data"]
     if dirty and not hdd(ctx).wipe:
         raise OmveError(
@@ -148,18 +253,33 @@ def _disks_check(ctx: Ctx) -> Change | None:
             f"disks hold data: {', '.join(dirty)}",
             f"set wipe: true in hdd to ERASE them (array {hdd(ctx).name})",
         )
-    text = ", ".join(f"{d.byid} -> {labs[d.byid]}" for d, _ in todo)
+    text = ", ".join(
+        f"{d.byid} -> {labs[d.byid]}" + (f" (replaces {old[d.byid]['id']})" if d.byid in old else "")
+        for d, _ in todo
+    )
     if dirty:
         return Change(f"ERASE {', '.join(dirty)} and format XFS: {text}", True, hdd(ctx).name)
     return Change(f"format XFS: {text}")
 
 
+def _labels_for(ctx: Ctx, todo: list[Disk], old: dict[str, dict]) -> dict[str, str]:
+    """byid -> label: the one of the replaced disk, or the next free one."""
+    fresh = next_labels(ctx, [d for d in todo if d.byid not in old])
+    return fresh | {k: x["label"] for k, x in old.items()}
+
+
 def _disks_apply(ctx: Ctx) -> None:
-    """Partition + mkfs.xfs each unprepared disk (confirmation already given)."""
-    todo = unprepared(ctx)
-    labs = next_labels(ctx, [d for d, _ in todo])
-    for d, _ in todo:
-        ctx.sys.disks.prepare_xfs(d.byid, labs[d.byid])
+    """Partition + mkfs.xfs each unprepared disk (confirmation already given). Replaced disks are
+    noted first: until they are rebuilt, the nightly job leaves the parity alone."""
+    todo = [d for d, _ in unprepared(ctx)]
+    old = replacements(ctx, todo)
+    labs = _labels_for(ctx, todo, old)
+    if old:
+        new = [{"label": x["label"], "role": x["role"]} for x in old.values()]
+        _set_rebuild_list(ctx, [x for x in rebuild_list(ctx) if x not in new] + new)
+    for d in todo:
+        uuid = old[d.byid]["dir"].removeprefix(OMV_DIR) if d.byid in old else None
+        ctx.sys.disks.prepare_xfs(d.byid, labs[d.byid], uuid)
 
 
 # --- steps 4-5: OMV mounts --------------------------------------------------------------------
@@ -181,7 +301,7 @@ def mntent(ctx: Ctx, d: Disk) -> dict | None:
 
 def omv_dir(ctx: Ctx, d: Disk) -> str:
     """The folder OMV mounts a disk on (/srv/dev-disk-by-uuid-<fs uuid>)."""
-    return f"/srv/dev-disk-by-uuid-{ctx.sys.disks.blkid(d.part, 'UUID')}"
+    return f"{OMV_DIR}{ctx.sys.disks.blkid(d.part, 'UUID')}"
 
 
 def disk_dir(ctx: Ctx, d: Disk) -> str | None:
@@ -215,8 +335,14 @@ def _all_mounted(ctx: Ctx) -> bool:
     return all(x and ctx.sys.disks.is_mountpoint(x) for x in dirs)
 
 
-def apply_step(sid: str, title: str, extra) -> Step:
-    """Apply OMV's pending changes; extra(ctx) -> text of what is still missing, or None."""
+def _array_dirs(ctx: Ctx) -> list[str]:
+    """The folder of every disk."""
+    return [x for d in disks(ctx) if (x := disk_dir(ctx, d))]
+
+
+def apply_step(sid: str, title: str, extra, dirs) -> Step:
+    """Apply OMV's pending changes; extra(ctx) -> text of what is still missing, or None; dirs(ctx) ->
+    folders to mount when OMV had nothing to change (a disk replaced or plugged in again)."""
 
     def check(ctx: Ctx) -> Change | None:
         """Nothing pending and the extra condition holds."""
@@ -226,8 +352,11 @@ def apply_step(sid: str, title: str, extra) -> Step:
         return Change("apply OMV's pending changes" + (f" ({missing})" if missing else ""))
 
     def apply(ctx: Ctx) -> None:
-        """Config.applyChanges."""
+        """Config.applyChanges, then start the mounts that are not up."""
         ctx.sys.omv.apply_changes()
+        for x in dirs(ctx):
+            if not ctx.sys.disks.is_mountpoint(x):
+                ctx.sys.systemd.start(ctx.sys.systemd.mount_unit(x))
 
     return Step(sid, title, check, apply)
 
@@ -423,6 +552,22 @@ def _snapraid_apply(ctx: Ctx) -> None:
         )
 
 
+def _skip_check(ctx: Ctx) -> Change | None:
+    """The parity leaves backups/ out. It rebuilds a dead disk from the others as they were at the last
+    sync, and the backups change every night: with them in, each night would cost some files."""
+    rules = plugin_list(ctx, "conf.service.snapraid.rule", "openmediavault-snapraid")
+    if any(r.get("rule1") == PARITY_SKIPS and not int(r.get("rtype") or 0) for r in rules):
+        return None
+    return Change(f"SnapRAID leaves {PARITY_SKIPS} out of the parity")
+
+
+def _skip_apply(ctx: Ctx) -> None:
+    """SnapRaid.setRule (rtype 0 = exclude)."""
+    ctx.sys.omv.call(
+        "SnapRaid", "setRule", {"uuid": NEW_UUID, "rule1": PARITY_SKIPS, "prepend": False, "rtype": 0}
+    )
+
+
 def snapraid_conf(ctx: Ctx) -> str:
     """The SnapRAID config OMV writes for the array."""
     return f"/etc/snapraid/{hdd(ctx).name}.conf"
@@ -497,16 +642,12 @@ def array_info(ctx: Ctx) -> dict:
 
 def _info_check(ctx: Ctx) -> Change | None:
     """The file matches."""
-    import json
-
     want = json.dumps(array_info(ctx), indent=2, sort_keys=True) + "\n"
     return None if ctx.sys.files.read_text(ARRAY_JSON) == want else Change(f"write {ARRAY_JSON}")
 
 
 def _info_apply(ctx: Ctx) -> None:
     """Write it."""
-    import json
-
     ctx.sys.files.ensure_dir("/etc/omve")
     ctx.sys.files.write_if_changed(ARRAY_JSON, json.dumps(array_info(ctx), indent=2, sort_keys=True) + "\n")
 
@@ -571,10 +712,13 @@ def steps(ctx: Ctx) -> Iterator[Step]:
         "array.apply-mounts",
         "array disks mounted",
         lambda c: None if _all_mounted(c) else "disks not mounted yet",
+        _array_dirs,
     )
     yield Step("array.mergerfs", f"MergerFS {hdd(ctx).name}", _mergerfs_check, _mergerfs_apply)
     yield Step("array.snapraid", f"SnapRAID {hdd(ctx).name}", _snapraid_check, _snapraid_apply)
-    yield apply_step("array.apply", "MergerFS mounted, SnapRAID configured", _applied_missing)
+    yield Step("array.parity-skip", "backups/ out of the parity", _skip_check, _skip_apply)
+    applied = "MergerFS mounted, SnapRAID configured"
+    yield apply_step("array.apply", applied, _applied_missing, lambda c: [pool_dir(c)])
     yield Step("array.mergerfs-live", "MergerFS branches live", _live_check, _live_apply, idle=False)
     yield Step("array.bind", f"array at {hdd(ctx).mountpoint}", _bind_check, _bind_apply, idle=False)
     yield Step("array.info", "array description for SpyTower", _info_check, _info_apply, idle=False)
@@ -608,6 +752,7 @@ def steps(ctx: Ctx) -> Iterator[Step]:
         0o700,
         None,
     )
+    yield Step("array.rebuild", "replaced disks rebuilt", _rebuild_check, _rebuild_apply, idle=False)
 
 
 def shares(ctx: Ctx) -> list:

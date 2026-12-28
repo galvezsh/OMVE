@@ -1,6 +1,6 @@
 # Blocks: preflight and base (F2)
-Reference implementation (0.18): `git show main:lib/preflight.sh`, `main:lib/packages.sh`,
-`main:lib/kernel.sh`, `main:lib/zfs.sh`, `main:lib/memory.sh`, `main:lib/sysdisk.sh`, `main:omve`
+Reference implementation (0.18): `git show 8d6dc27:lib/preflight.sh`, `8d6dc27:lib/packages.sh`,
+`8d6dc27:lib/kernel.sh`, `8d6dc27:lib/zfs.sh`, `8d6dc27:lib/memory.sh`, `8d6dc27:lib/sysdisk.sh`, `8d6dc27:omve`
 (cmd_install, stage2). Port the behaviour, not the code. Every step: check() changes nothing.
 
 ## preflight (no steps that change anything; all checks run, then one PreflightError lists failures)

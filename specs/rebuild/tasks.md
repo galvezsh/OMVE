@@ -42,7 +42,7 @@ failure that is still unexplained after two attempts (races, boot problems). Nev
 - [x] T3.1 (M) accounts steps 1-9 + tests.
 - [x] T3.2 (H) lockout + SSH steps 10-14, key confirmation flow; VM: key login works, password
       login refused after confirmation, `sshd -T` values. (AC10)
-- [x] T3.3 (M) banner (files/banner/ from main:lib/banner.sh) step 15; VM: login shows it.
+- [x] T3.3 (M) banner (files/banner/ from 8d6dc27:lib/banner.sh) step 15; VM: login shows it.
 
 ## F4 Storage ZFS (blocks/3-storage.md) → b3-L2, b3-L3
 - [x] T4.1 (H) Mountpoint guard experiment in the VM (chattr +i with ZFS import, OMV shares,

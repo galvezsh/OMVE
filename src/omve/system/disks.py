@@ -133,14 +133,21 @@ def pool_member_disks(zpool_status: str) -> set[str]:
     return out
 
 
+def _clear_signatures(dev: str) -> None:
+    """Forget what a disk or partition held. A ZFS member keeps 4 labels, two of them past the area
+    mkfs overwrites: they are cleared first, or blkid would later see two filesystems (= none)."""
+    proc.run(["zpool", "labelclear", "-f", dev], check=False)  # fails when there is no ZFS label
+    proc.run(["wipefs", "-a", dev])
+
+
 def wipe(name: str) -> None:
-    """wipefs -a on a whole disk and its partitions (only after a typed confirmation)."""
+    """Clear a whole disk and its partitions (only after a typed confirmation)."""
     dev = by_id(name)
     if dev is None:
         raise ValueError(f"disk {name} missing")
     parts = proc.run(["lsblk", "-nro", "PATH", dev], quiet=True).out.split()
     for p in reversed(parts):
-        proc.run(["wipefs", "-a", p])
+        _clear_signatures(p)
 
 
 def chattr_immutable(path: str, on: bool = True) -> None:
@@ -189,14 +196,15 @@ def labels() -> list[str]:
     return r.out.split()
 
 
-def prepare_xfs(name: str, label: str) -> None:
-    """One GPT partition with one XFS labelled `label` on a by-id disk (only after a confirmation)."""
+def prepare_xfs(name: str, label: str, uuid: str | None = None) -> None:
+    """One GPT partition with one XFS labelled `label` on a by-id disk (only after a confirmation);
+    uuid: the filesystem takes this UUID (a disk that replaces another one)."""
     import time
 
     dev = by_id(name)
     if dev is None:
         raise ValueError(f"disk {name} missing")
-    proc.run(["wipefs", "-qa", dev])
+    wipe(name)
     proc.run(["sgdisk", "--zap-all", dev])
     proc.run(["sgdisk", "-o", "-n", "1:0:0", "-t", "1:8300", "-c", f"1:{label}", dev])
     proc.run(["partprobe", dev], check=False)
@@ -208,8 +216,17 @@ def prepare_xfs(name: str, label: str) -> None:
         time.sleep(1)
     else:
         raise ValueError(f"{part} did not appear after partitioning")
-    proc.run(["mkfs.xfs", "-f", "-q", "-L", label, part], timeout=1800)
+    _clear_signatures(part)  # an older partition at the same place may have left its own
+    ident = ["-m", f"uuid={uuid}"] if uuid else []
+    proc.run(["mkfs.xfs", "-f", "-q", *ident, "-L", label, part], timeout=1800)
     proc.run(["udevadm", "settle"], check=False)
+
+
+def snapraid_fix(conf: str, name: str, logfile: str) -> bool:
+    """Fill one SnapRAID disk (its name, or parity / 2-parity) from the others; False when something
+    could not be rebuilt. A new run goes on where a cut one stopped."""
+    argv = ["snapraid", "-c", conf, "-d", name, "-l", logfile, "fix"]
+    return proc.run(argv, check=False, timeout=14 * 86400).rc == 0
 
 
 def rotational(dev: str) -> bool:

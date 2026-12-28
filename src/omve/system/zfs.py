@@ -2,6 +2,7 @@
 
 import re
 
+from omve.system import disks as disks_mod
 from omve.system import proc
 
 POOL = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
@@ -36,15 +37,29 @@ def pool_exists(pool: str) -> bool:
     return proc.run(["zpool", "list", "-H", "-o", "name", _pool(pool)], check=False, quiet=True).rc == 0
 
 
-def importable(pool: str) -> bool:
-    """True when `zpool import` (scan) offers a pool with this name."""
-    r = proc.run(["zpool", "import"], check=False, quiet=True)
-    return re.search(rf"^\s*pool:\s*{re.escape(pool)}\s*$", r.out, re.MULTILINE) is not None
+def importable(pool: str, names: list[str]) -> str:
+    """The numeric id of a pool with this name that `zpool import` offers and that lives only on the
+    given by-id disks ("" = none): a pool of the same name on any other disk is not ours."""
+    r = proc.run(["zpool", "import", "-d", str(disks_mod.BY_ID)], check=False, quiet=True)
+    ours = {disks_mod.by_id(n) for n in names} - {None}
+    for section in re.split(r"(?m)^\s*pool:\s*", r.out)[1:]:
+        found = re.search(r"(?m)^\s*id:\s*(\d+)\s*$", section)
+        if section.split("\n", 1)[0].strip() != pool or found is None:
+            continue
+        words = re.findall(r"(?m)^\s+(\S+)\s+[A-Z]+", section.split("config:")[-1])
+        links = [disks_mod.BY_ID / w for w in words]
+        used = {disks_mod.parent_disk(str(x.resolve())) for x in links if x.exists()}
+        if used and used <= ours:
+            return found.group(1)
+    return ""
 
 
-def import_pool(pool: str) -> None:
-    """zpool import <pool> (by-id device names)."""
-    proc.run(["zpool", "import", "-d", "/dev/disk/by-id", _pool(pool)], timeout=600)
+def import_pool(pool: str, pool_id: str) -> None:
+    """zpool import by id, with by-id device names. -f: after a reinstall ZFS says that the pool belongs
+    to another system; importable() already made sure that its disks are the profile's."""
+    if not pool_id.isdigit():
+        raise ValueError(f"not a pool id: {pool_id!r}")
+    proc.run(["zpool", "import", "-f", "-d", str(disks_mod.BY_ID), pool_id, _pool(pool)], timeout=600)
 
 
 def create_pool(pool: str, mountpoint: str, vdevs: list[tuple[str, list[str]]]) -> None:

@@ -90,11 +90,11 @@ def expected(ctx: Ctx) -> dict:
         extra = borg if tier == FAST and f.backup is not False else []
         items.append(_item(f"folder:{f.path}", [_p(f"{base}/{f.path}", tier)], tier_words(ctx, tier) + extra))
     folder, tier, label = _backups_place(ctx)
-    words = tier_words(ctx, tier)
+    in_array = tier == HDD and st.hdd is not None and st.hdd.type == "array"
+    words = [] if in_array else tier_words(ctx, tier)  # the array's parity leaves backups/ out
     items.append(_item("backups", [_p(folder, tier, label)], words))
-    if bk:  # the array's parity skips backups/borg/
-        array_tier = tier == HDD and st.hdd is not None and st.hdd.type == "array"
-        items.append(_item("borg-repo", [_p(f"{folder}/borg", tier, label)], [] if array_tier else words))
+    if bk:
+        items.append(_item("borg-repo", [_p(f"{folder}/borg", tier, label)], words))
     items.append(_item("system-image", [_p(f"{folder}/omvbackup", tier, label)], words))
     if st.hdd is not None and st.hdd.type == "array":
         from omve.blocks import array

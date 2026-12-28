@@ -41,7 +41,8 @@ class Secrets(Mapping[str, str]):
 
 
 def parse(text: str) -> tuple[Secrets, list[Problem]]:
-    """Parse secrets.env: comments, blank lines, KEY=value, surrounding quotes stripped, no expansion."""
+    """Parse secrets.env: comments, blank lines, KEY=value, surrounding quotes stripped, no expansion.
+    A key with nothing after the = is a secret still to write: it does not count as present."""
     values: dict[str, str] = {}
     problems: list[Problem] = []
     for n, line in enumerate(text.splitlines(), 1):
@@ -60,6 +61,8 @@ def parse(text: str) -> tuple[Secrets, list[Problem]]:
             value = value[1:-1]
         if key in values:
             problems.append(Problem(FILE, key, E_PROFILE_DUP, f"given twice (line {n})"))
+            continue
+        if not value:
             continue
         values[key] = value
         add_secret(value)

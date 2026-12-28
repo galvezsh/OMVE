@@ -110,10 +110,10 @@ def _server(c: Checker, s: dict[str, Any], raw: RawProfile) -> None:
         c.warnings.append("server.yaml: no mail: section: alerts and reports are not sent")
     sec = raw.secrets
     if mail is not None and "MAIL_PASSWORD" not in sec:
-        c.add(SECRETS, "MAIL_PASSWORD", E_SECRET_MISSING, "needed by the mail: section")
+        c.add(SECRETS, "MAIL_PASSWORD", E_SECRET_MISSING, "missing or empty: needed by the mail: section")
     if (s.get("features") or {}).get("backup"):
         if "BACKUP_PASSPHRASE" not in sec:
-            c.add(SECRETS, "BACKUP_PASSPHRASE", E_SECRET_MISSING, "needed by features.backup (keep a copy!)")
+            c.add(SECRETS, "BACKUP_PASSPHRASE", E_SECRET_MISSING, "missing or empty: needed by backup")
         elif len(sec["BACKUP_PASSPHRASE"]) < MIN_PASSPHRASE:
             c.add(
                 SECRETS, "BACKUP_PASSPHRASE", E_PROFILE_VALUE, f"must be at least {MIN_PASSPHRASE} characters"
@@ -280,9 +280,12 @@ def _app(c: Checker, raw_app: RawApp, app: dict[str, Any], ctx: dict[str, Any]) 
         for name in app.get(kind) or []:
             if name in env_keys:
                 c.add(file, f"{kind}.{name}", E_PROFILE_DUP, "also set in env:")
-            if name and f"{prefix}_{name}" not in ctx["secrets"]:
-                c.add(SECRETS, f"{prefix}_{name}", E_SECRET_MISSING, f"needed by app {raw_app.name}")
-            ctx["used"].add(f"{prefix}_{name}")
+            key = f"{prefix}_{name}"
+            if name and key not in ctx["secrets"]:
+                c.add(SECRETS, key, E_SECRET_MISSING, f"missing or empty: needed by app {raw_app.name}")
+            elif name and kind == "secrets" and "'" in ctx["secrets"][key]:
+                c.add(SECRETS, key, E_PROFILE_VALUE, "may not contain ' (single quote)")
+            ctx["used"].add(key)
     if app.get("privileged"):
         c.warnings.append(f"{file}: privileged: true gives the container full access to the server")
 

@@ -17,6 +17,8 @@ from omve.errors import (
 from omve.system.omv import NEW_UUID
 
 POOL_PROPS = {"compression": "lz4", "atime": "off", "xattr": "sa", "acltype": "posix"}
+SMB_DROPIN = "/etc/systemd/system/smbd.service.d/10-omve.conf"
+SMB_RESTART = "[Service]\nRestart=on-failure\nRestartSec=30\n"
 SMB_SHARE = {
     "enable": True,
     "comment": "OMVE",
@@ -199,7 +201,7 @@ def pool_step(tier: Tier) -> Step:
         z = ctx.sys.zfs
         if z.pool_exists(tier.pool):
             return None
-        if tier.import_ and z.importable(tier.pool):
+        if tier.import_ and z.importable(tier.pool, disks):
             return Change(f"import pool {tier.pool}")
         data, _ = disk_problems(ctx, disks)
         layout = " + ".join(f"{k} {' '.join(v)}" for k, v in _vdevs(tier))
@@ -217,8 +219,9 @@ def pool_step(tier: Tier) -> Step:
         """Guard the mountpoint, then import, or wipe + create."""
         z = ctx.sys.zfs
         guard_mountpoint(ctx, tier.mountpoint)
-        if tier.import_ and z.importable(tier.pool):
-            z.import_pool(tier.pool)
+        pool_id = z.importable(tier.pool, disks) if tier.import_ else ""
+        if pool_id:
+            z.import_pool(tier.pool, pool_id)
             return
         data, _ = disk_problems(ctx, disks)
         for name in data:
@@ -226,8 +229,11 @@ def pool_step(tier: Tier) -> Step:
         z.create_pool(tier.pool, tier.mountpoint, _vdevs(tier))
 
     def verify(ctx: Ctx) -> None:
-        """ONLINE and mounted."""
+        """Mounted, and ONLINE (an imported pool may lack a disk: it works, with a warning)."""
         h = ctx.sys.zfs.health(tier.pool)
+        if h == "DEGRADED" and tier.import_:
+            ctx.ui.warn(f"pool {tier.pool} is DEGRADED: a disk is missing or failing (zpool status)")
+            h = "ONLINE"
         if h != "ONLINE" or not ctx.sys.zfs.mounted(tier.pool):
             raise OmveError(E_VERIFY, f"pool {tier.pool} is {h or 'missing'} or not mounted")
 
@@ -577,6 +583,30 @@ def _smb_apply(ctx: Ctx) -> None:
     ctx.sys.omv.call("SMB", "setSettings", s)
 
 
+def _smb_restart_check(ctx: Ctx) -> Change | None:
+    """systemd starts Samba again when it fails. OMV restarts it several times in a second when shares
+    change; now and then one of them hangs, and Samba's own unit would stay down for good."""
+    return None if ctx.sys.files.read_text(SMB_DROPIN) == SMB_RESTART else Change("restart Samba if it fails")
+
+
+def _smb_restart_apply(ctx: Ctx) -> None:
+    """Write the drop-in."""
+    ctx.sys.files.ensure_dir(SMB_DROPIN.rsplit("/", 1)[0])
+    ctx.sys.files.write_if_changed(SMB_DROPIN, SMB_RESTART)
+    ctx.sys.systemd.daemon_reload()
+
+
+def _smb_running_check(ctx: Ctx) -> Change | None:
+    """Samba is really running."""
+    return None if ctx.sys.systemd.is_active("smbd.service") else Change("start Samba (it is not running)")
+
+
+def _smb_running_apply(ctx: Ctx) -> None:
+    """A clean restart (also of one that hangs while starting)."""
+    ctx.sys.systemd.reset_failed("smbd.service")
+    ctx.sys.systemd.restart("smbd.service")
+
+
 def steps(ctx: Ctx) -> Iterator[Step]:
     """Pools, datasets, owners, OMV discovery, shares, apply, guards."""
     ts = tiers(ctx)
@@ -609,7 +639,9 @@ def steps(ctx: Ctx) -> Iterator[Step]:
 
         yield from array.steps(ctx)
         specs += array.shares(ctx)
-    if any(sh.smb for sh in specs):
+    smb = any(sh.smb for sh in specs)
+    if smb:
+        yield Step("storage.smb-restart", "Samba restart on failure", _smb_restart_check, _smb_restart_apply)
         yield Step("storage.smb-on", "Samba on", _smb_check, _smb_apply)
     for sh in specs:
         yield from share_steps(sh)
@@ -619,6 +651,8 @@ def steps(ctx: Ctx) -> Iterator[Step]:
         lambda c: Change("apply OMV's pending changes") if c.sys.omv.is_dirty() else None,
         lambda c: c.sys.omv.apply_changes(),
     )
+    if smb:
+        yield Step("storage.smb-running", "Samba running", _smb_running_check, _smb_running_apply)
     for t in ts:
         yield guard_step(t.mountpoint)
 

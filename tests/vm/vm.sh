@@ -164,7 +164,10 @@ cmd_push() {
     sers=$(printf '%s\n' "$VM_DISKS" | awk -F'|' 'NF >= 4 && $5 != "ssd" {print $4}')
     [[ -n "$layout" && -z "$sers" ]] && die "push <layout> needs tests/vm/private.env (VM_DISKS)"
     # Tracked + new files, minus everything .gitignore keeps private (CONTEXT*, tmp/, private.env).
-    (cd "$REPO" && git ls-files -co --exclude-standard -z | tar -c --null -T - -f "$TMPD/repo.tar")
+    # Files deleted but not committed yet are still listed by git: skipped.
+    (cd "$REPO" && git ls-files -co --exclude-standard -z \
+        | while IFS= read -r -d '' f; do [[ ! -e "$f" ]] || printf '%s\0' "$f"; done \
+        | tar -c --null -T - -f "$TMPD/repo.tar")
     if [[ -n "$layout" ]]; then
         local p="$REPO/tests/fixtures/profiles/$layout"
         [[ "$layout" == */* ]] && p=$layout  # a profile folder outside the repo (kept private)

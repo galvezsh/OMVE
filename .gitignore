@@ -1,7 +1,6 @@
 # Secrets and local settings
 *.env
 secrets/
-omve.local.conf
 # Logs and temp
 *.log
 tmp/
@@ -10,8 +9,6 @@ tmp/
 *.iso
 # Raw server backups (contain secrets)
 backups/
-# Real stack env files
-stacks/**/.env
 # Built packages
 dist/
 
@@ -24,7 +21,5 @@ __pycache__/
 .ruff_cache/
 # VM test helpers: private disk models/serials
 tests/vm/private.env
-# Old agent notes (0.18 history), local only
-CONTEXT-*.md
 # Profile fixtures: fake secrets, needed by the tests
 !tests/fixtures/profiles/**/secrets.env

@@ -430,7 +430,7 @@ def mail_wanted(ctx: Ctx) -> dict | None:
 
 def _mail_check(ctx: Ctx) -> Change | None:
     """Settings equal (no mail: only a warning when notifications are off)."""
-    cur = ctx.sys.omv.call("EmailNotification", "get")
+    cur = ctx.sys.omv.call("EmailNotification", "get", secret=True)  # the answer has the password
     want = mail_wanted(ctx)
     if want is None:
         if not cur.get("enable"):

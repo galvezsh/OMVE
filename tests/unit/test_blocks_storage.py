@@ -50,6 +50,15 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(self.b.run([storage.BLOCK], yes=True).changes, 0)
         self.assertEqual(self.b.sys.calls, before)
 
+    def test_samba_down_is_started(self) -> None:
+        """Samba failed (OMV restarts it in bursts): the next run starts it; systemd retries by itself."""
+        w = self.b.sys.world
+        self.b.run([storage.BLOCK], yes=True)
+        self.assertIn("Restart=on-failure", w.files[storage.SMB_DROPIN])
+        w.units.discard("smbd.service")
+        self.assertEqual(self.b.run([storage.BLOCK], yes=True).changes, 1)
+        self.assertIn("smbd.service", w.units)
+
     def test_disks_with_data_need_wipe_and_typed_name(self) -> None:
         """Data on a disk: error without wipe; with wipe a typed confirmation that --yes never gives."""
         self.b.sys.world.disk_state["ata-DISK_A1"] = "data"
@@ -74,7 +83,7 @@ class StorageTest(unittest.TestCase):
         }
         w.disk_state.update({"ata-DISK_A1": "data", "ata-DISK_A2": "data"})
         self.b.run([storage.BLOCK], yes=True)
-        self.assertIn("zfs.import_pool tank", self.b.sys.calls)
+        self.assertIn("zfs.import_pool tank 123", self.b.sys.calls)
         self.assertFalse(
             [c for c in self.b.sys.calls if c.startswith(("zfs.create_pool tank", "disks.wipe"))]
         )

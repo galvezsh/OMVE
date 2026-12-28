@@ -1,5 +1,5 @@
 # Blocks: vms (F7), health and dashboard (F8)
-Reference (0.18): `git show main:lib/virt.sh`, `main:lib/health.sh`, `main:lib/dashboard.sh`.
+Reference (0.18): `git show 8d6dc27:lib/virt.sh`, `8d6dc27:lib/health.sh`, `8d6dc27:lib/dashboard.sh`.
 
 ## vms (features.vms; off = nothing of KVM is installed or touched)
 | # | Step id | check (None when…) | apply | Notes |
@@ -56,4 +56,4 @@ login in a browser: left to the owner.
 /etc/omve/version (text), /etc/omve/language (text), /etc/omve/array.json (array.md step 11),
 /etc/omve/events.conf, /etc/omve/nightly.json + /var/lib/omve/nightly.json +
 /var/lib/omve/parity-state.json (backup block), /etc/omve/backup.pass (0600). Plugin-owned:
-/var/lib/omve/{smart,updates,alerts,critical-restarts,autoheal}.json, /run/omve/*.
+/var/lib/omve/{smart,updates,alerts,critical-restarts}.json, /run/omve/*.

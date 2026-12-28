@@ -60,8 +60,9 @@ def group_members() -> list[str]:
         return []
 
 
-def compose(project: str, app_dir: str, *args: str, timeout: float = 900) -> str:
-    """docker compose -p P -f compose.yaml --env-file .env ARGS (cwd = the app folder)."""
+def compose(project: str, app_dir: str, *args: str, timeout: float = 7200) -> str:
+    """docker compose -p P -f compose.yaml --env-file .env ARGS (cwd = the app folder). The time covers
+    downloading the images on a slow line."""
     argv = ["docker", "compose", "-p", _project(project), "-f", "compose.yaml", "--env-file", ".env", *args]
     return proc.run(argv, cwd=app_dir, timeout=timeout).out
 

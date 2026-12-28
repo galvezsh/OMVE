@@ -1,5 +1,5 @@
 # Block: storage — ZFS tiers, folders, shares (F4)
-Reference (0.18): `git show main:lib/storage.sh` (pool_create, mountpoint_ready, disk_state,
+Reference (0.18): `git show 8d6dc27:lib/storage.sh` (pool_create, mountpoint_ready, disk_state,
 pool_tune, dataset_ensure, folder_perms, share_setup, smb_enable). DATA SAFETY FIRST: no
 destructive command runs without a destructive Change confirmed by typing the pool name.
 
@@ -21,11 +21,13 @@ destructive command runs without a destructive Change confirmed by typing the po
 | 5 | storage.dataset:<path> (fixed places + folders on zfs tiers, parents first) | `zfs list <path>` exists and every wanted property equals `zfs get -H -o value` | create: `zfs create -o k=v … <path>`; existing: `zfs set k=v` per differing property | if the target folder already exists with files and is not a mountpoint → Fatal E-STORAGE-OVERLAP (move by hand) |
 | 6 | storage.owner:<path> | owner/group/mode match `stat`; with acl: `getfacl` has `group:<g>:rwx` and default entries | `chown`, `chmod`, `setfacl -m g:<g>:rwx -d -m u::rwx,g::rwx,g:<g>:rwx,o::---` on the folder and each subfolder (mkdir first) | ShareMgmt `mode` does not chmod: OMVE does it |
 | 7 | storage.discover | every OMVE dataset is in `conf.system.filesystem.mountpoint` (fsname = dataset path) | `Zfs.doDiscover {"addMissing": true, "deleteStale": false}` | OMV must see datasets before shares |
+| 7b | storage.smb-restart | (any share with smb) /etc/systemd/system/smbd.service.d/10-omve.conf = Restart=on-failure, RestartSec=30 | write + daemon-reload | OMV restarts Samba in bursts: one can hang and time out (specs/review-2026-12-22.md, R9) |
 | 8 | storage.smb-on | (any share with smb) `SMB.getSettings` enable true and extraoptions contains `auth_audit` | `SMB.setSettings` with enable true and extraoptions + `log level = <loglevel> auth_audit:2` | auth_audit feeds SpyTower Eventos |
 | 9 | storage.share:<name> | `conf.system.sharedfolder` has <name> with mntentref = the dataset's mntent uuid and reldirpath "/" | `ShareMgmt.set {uuid: NEW_UUID or existing, name, reldirpath: "/", comment: "OMVE", mntentref, mode: "775"}` | mntent uuid: `conf.system.filesystem.mountpoint` where fsname == dataset path |
 | 10 | storage.share-privs:<name> | (smb) privileges = smb.user perms 7 | `ShareMgmt.setPrivileges {uuid, privileges: [{type: "user", name, perms: 7}]}` | |
 | 11 | storage.smb-share:<name> | `conf.service.smb.share` has one with sharedfolderref = share uuid | `SMB.setShare {uuid: NEW_UUID, enable: true, sharedfolderref, comment: "OMVE", guest: "no", readonly: false, browseable: true, recyclebin: false, recyclemaxsize: 0, recyclemaxage: 0, hidedotfiles: true, inheritacls: true, inheritpermissions: false, easupport: false, storedosattributes: false, hostsallow: "", hostsdeny: "", audit: false, timemachine: false, extraoptions: ""}` | |
 | 12 | storage.apply | Config.isDirty false | apply_changes | |
+| 12b | storage.smb-running (after storage.apply) | smbd.service active | reset-failed + restart | R9 |
 | 13 | storage.guard:<mp> | see "Mountpoint guard" | | |
 
 ## Fixed-place datasets (fast pool `F`, hdd zfs pool `H`)

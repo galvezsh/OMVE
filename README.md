@@ -130,7 +130,7 @@ values, loose permissions and missing secrets are reported all at once.
 | One SnapRAID content copy (/snapraid.content) | system disk | one more copy on every data disk |
 | Apps' data, database dumps, VMs, fast folders | fast pool | its mirror/raidz, nightly Borg (not VMs) |
 | Hard-disk folders | hdd tier | its ZFS redundancy or the array's parity |
-| Backups (Borg repository, system images) | backups place | the tier (the array's parity skips backups/borg/) |
+| Backups (Borg repository, system images) | backups place | the ZFS redundancy; in an array nothing: the parity leaves `backups/` out, because it changes every night and a dead disk could then not be rebuilt whole |
 
 OMVE writes this map to `/etc/omve/storage-map.json` and checks it after every `omve apply`,
 every night and in SpyTower (Discos tab): a thing found on another disk (for example a pool that
@@ -174,6 +174,23 @@ A dead disk with no clone: install OMV 8 from the ISO on a new disk and restore 
 from a live USB stick (`fsarchiver restfs`), or install OMV 8, run `omve apply` with the same
 profile (pools are imported, never formatted) and `borg extract` the system state (above).
 
+### Replacing a disk of the array
+A dead (or missing) data disk takes the whole array down at the next boot: SSH, OMV and the apps that
+do not use the array go on, SpyTower names the disk in red and mails you, and the parity is left as it
+was. Nothing is lost while you wait for the new disk, and nobody can change the other disks meanwhile.
+1. Server **off**. Take the bad disk out (also when it still half works) and connect the new one: at
+   least as big as the old one, and no bigger than the parity disk when it is a data disk.
+2. In `storage.yaml` put the new disk's name (`ls /dev/disk/by-id`) where the old one was, in `data:`,
+   `parity:` and `backups.disk`. If the new disk holds something, set `wipe: true` in `hdd`.
+3. `omve apply`, inside `tmux` (it takes hours with big disks): it formats the new disk with the name
+   and identity of the old one and rebuilds its files from the other disks. Cut short, run it again: it
+   goes on. Until it ends, the nightly job does not touch the parity.
+4. Set `wipe: false` again.
+
+If some file cannot be rebuilt (E-ARRAY-REBUILD) the log lists it: they are files whose neighbours on
+the other disks changed after the last parity sync. When the dead disk held `backups/`, the backups
+start again from zero that night.
+
 ## SpyTower
 Menu **SpyTower** in OMV (or `http://<server>/spytower/`), with an OMV administrator session:
 disks (SMART, wear of SSDs including a SATA system disk), pools and the array, apps, VMs, backups,
@@ -201,30 +218,28 @@ and "Undo" brings the previous mark back. The mark is kept on the server, for ev
 
 Each event shows where it came from (hover it) and a "View in OMV ↗" link to the matching OMV
 page. Nothing new runs all the time: a small timer (`omve-events`, every minute) reads what the
-system already logs from where it stopped last time. Events are kept on a dataset marked
-`use: events` in the profile (an SSD pool is best; `owner: {mode: "0700"}`), one file per month,
-for `events.keep_months` months (12 by default). If that pool is missing they wait on the system
-disk and move there when it is back. OMVE also turns on Samba's log of failed logins, which OMV
-leaves off.
+system already logs from where it stopped last time. Events are kept on the system disk
+(`/var/lib/omve/events`, also in the nightly backup), one file per month, for `events.keep_months`
+months (12 by default). OMVE also turns on Samba's log of failed logins, which OMV leaves off.
 
 ### E-mail alerts
 If a serious (red) problem appears, the server sends you an e-mail, reminds you every 12 h while
 it lasts and tells you when it is solved. To turn it on, in the profile:
 
 ```yaml
-mail:
-  to: you@gmail.com
-  password: "abcd efgh ijkl mnop"   # Google app password, not your normal one
+mail:                      # server.yaml
+  to: you@gmail.com        # who gets the alerts
+```
+```
+MAIL_PASSWORD=abcd efgh ijkl mnop     # secrets.env: a Google app password, not your normal one
 ```
 
-With Gmail that is all you need (create it at myaccount.google.com/apppasswords). For another
-provider add `server`, `port`, `tls` and, if the user name is not the address, `user`; with `cc`
-it also goes to a second address. The password can live in `/root/omve.secrets`
-(`OMVE_MAIL_PASSWORD=...`) instead of the profile. OMVE configures it in OMV and, when something
-changes, sends you a test e-mail. Without `mail:` in the profile, set it up by hand in *System →
-Notification*.
+With Gmail that is all you need (create the app password at myaccount.google.com/apppasswords, with
+or without its spaces). If the account that sends is not the one in `to`, put it in `user`. For
+another provider add `server`, `port` and `tls`; with `cc` it also goes to a second address. OMVE
+configures it in OMV and, when something changes, sends you a test e-mail. Without `mail:` in the
+profile, set it up by hand in *System → Notification*.
 The reminder interval is changed in `/etc/default/omve-alert`.
-
 
 ### Container image updates
 Every day SpyTower checks for new images. Apps labelled `omve.update: "auto"` update themselves
@@ -280,6 +295,7 @@ Every failure prints a stable code (scripts and tests rely on the code, never on
 | E-DISK-MISSING, E-DISK-BUSY, E-DISK-SYSTEM | A profile disk is missing, in use, or is the system disk |
 | E-STORAGE-NOTEMPTY, E-STORAGE-OVERLAP | A disk to set up holds data, or two places overlap |
 | E-ARRAY-PARITY, E-ARRAY-ROLE | Array: parity disk too small, or a disk changed role |
+| E-ARRAY-GONE, E-ARRAY-REBUILD | Array: a disk left the profile without a replacement (or is still connected), or some files of a replaced disk could not be rebuilt |
 | E-DOCKER-KEY, E-DOCKER-GROUP, E-DOCKER-SECURITY | Docker: repository key does not match, docker group misuse, security check failed |
 | E-APP-PRIV, E-APP-SOCK, E-APP-CAP, E-APP-DEVICE, E-APP-HOST, E-APP-UNCONFINED | An app asks for risky rights (privileged, Docker socket, capabilities, devices, host namespaces, no AppArmor/seccomp) without allowing it in app.yaml |
 | E-BACKUP-NOTREPO, E-BACKUP-PASS | Backup place is not a Borg repository, or its passphrase is wrong |
@@ -296,6 +312,9 @@ Every failure prints a stable code (scripts and tests rely on the code, never on
 - After adding a second parity disk SnapRAID refuses the normal sync once: run `snapraid -c
   /etc/snapraid/<array>.conf --force-full sync` by hand (it rebuilds all parity: hours on big
   disks); until then the nightly parity step fails (red in SpyTower).
+- An array installed before `backups/` was left out of the parity: if one disk held only backups,
+  SnapRAID sees it empty and refuses the next sync. Once, by hand: `snapraid -c
+  /etc/snapraid/<array>.conf --force-empty sync`.
 - MergerFS 2.42.0: when no disk of the array has `min_free` left, a write into the array can hang
   instead of failing with "disk full" (seen in the VM with `min_free` bigger than the disks). Keep
   `min_free` well below a disk's size and add a disk before the array fills up.

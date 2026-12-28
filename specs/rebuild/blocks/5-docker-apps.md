@@ -1,6 +1,6 @@
 # Blocks: docker and apps (F6)
-Reference (0.18): `git show main:lib/docker.sh` (daemon config, drop-in, start/park, group check),
-`main:stacks/*` (hardened compose files), `main:stacks/README.md` (rules, labels, traps),
+Reference (0.18): `git show 8d6dc27:lib/docker.sh` (daemon config, drop-in, start/park, group check),
+`8d6dc27:stacks/*` (hardened compose files), `8d6dc27:stacks/README.md` (rules, labels, traps),
 plugin `usr/sbin/omve-update` (update + rollback). Docs checked 2026-12-09: docs.docker.com/engine/install/debian
 (trixie supported), Compose file name `compose.yaml` is Docker's preferred name (`compose.yml` also
 read); top-level `version:` is obsolete; `docker compose up --wait [--wait-timeout N]` waits for

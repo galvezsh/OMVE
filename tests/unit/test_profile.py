@@ -382,6 +382,24 @@ class SchemaTest(Tmp):
             ),
         )
 
+    def test_empty_secret(self) -> None:
+        """KEY= with nothing behind counts as missing."""
+        path = self.profile("l1")
+        old = (path / "secrets.env").read_text()
+        lines = [x for x in old.splitlines() if not x.startswith("BACKUP_PASSPHRASE")]
+        self.write(path, "secrets.env", "\n".join([*lines, "BACKUP_PASSPHRASE="]))
+        self.assertEqual(
+            self.problems(path), [("secrets.env", "BACKUP_PASSPHRASE", errors.E_SECRET_MISSING)]
+        )
+
+    def test_app_secret_with_a_quote(self) -> None:
+        """A ' cannot go into .env: said when the profile is read, not in the middle of the install."""
+        path = self.profile("l1")
+        name = "TRANSMISSION_WEB_PASS"
+        lines = [x for x in (path / "secrets.env").read_text().splitlines() if not x.startswith(name)]
+        self.write(path, "secrets.env", "\n".join([*lines, f"{name}=it's"]))
+        self.assertEqual(self.problems(path), [("secrets.env", name, errors.E_PROFILE_VALUE)])
+
     def test_no_keys(self) -> None:
         """No keys/*.pub: E-PROFILE-MISSING (key-only SSH would lock the admin out)."""
         path = self.profile("l3")
