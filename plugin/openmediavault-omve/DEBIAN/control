@@ -1,5 +1,5 @@
 Package: openmediavault-omve
-Version: 0.29.1
+Version: 0.30.0
 Architecture: all
 Section: net
 Priority: optional

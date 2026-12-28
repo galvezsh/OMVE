@@ -193,7 +193,7 @@ start again from zero that night.
 
 ## SpyTower
 Menu **SpyTower** in OMV (or `http://<server>/spytower/`), with an OMV administrator session:
-disks (SMART, wear of SSDs including a SATA system disk), pools and the array, apps, VMs, backups,
+disks (SMART, wear of SSDs including a SATA system disk, hours and data read and written), pools and the array, apps, VMs, backups,
 parity, versions.
 
 ### Events: what happened, and when

@@ -487,6 +487,8 @@ class OMVRpcServiceOmve extends \OMV\Rpc\ServiceAbstract
             "size" => isset($d["size"]) ? $this->bytes(floatval($d["size"])) : "—", "type" => $type,
             "smart" => $d["smart"] ?? null, "asleep" => !empty($d["asleep"]), "passed" => $d["passed"] ?? null,
             "temp" => $d["temp"] ?? null, "hours" => $d["hours"] ?? null,
+            "readBytes" => $d["read_bytes"] ?? null, "writtenBytes" => $d["written_bytes"] ?? null,
+            "spinHours" => $d["spin_hours"] ?? null, "busyMinutes" => $d["busy_minutes"] ?? null,
             "realloc" => $d["realloc"] ?? null, "pending" => $d["pending"] ?? null,
             "uncorrectable" => $d["uncorrectable"] ?? null, "crc" => $d["crc"] ?? null,
             "wear" => $d["nvme"]["percentage_used"] ?? $d["wear"] ?? null,

@@ -372,6 +372,41 @@ function smartCell(d) {
   if (d.asleep) c.append(" ", el("span", "zzz", t("asleep")));
   return td("SMART", c);
 }
+// A number with its unit in the page's language ("2 años", "860 GB").
+const unit = (v, u, digits = 0) => new Intl.NumberFormat(LANG,
+  { style: "unit", unit: u, unitDisplay: u === "year" || u === "day" ? "long" : "short", maximumFractionDigits: digits }).format(v);
+// Hours as "2 años y 320 días"; under a year, only the days.
+function yearsDays(hours) {
+  const days = Math.floor(hours / 24), y = Math.floor(days / 365), d = days % 365;
+  if (!y) return unit(days, "day");
+  return new Intl.ListFormat(LANG).format([unit(y, "year"), ...(d ? [unit(d, "day")] : [])]);
+}
+// What the hours mean, line by line: time switched on, and time really working when the disk counts it.
+function hoursLines(d) {
+  const days = Math.floor(d.hours / 24), long = yearsDays(d.hours);
+  const lines = [t("hours_on", { t: days < 365 ? long : `${unit(days, "day")} (${long})` })];
+  if (d.spinHours !== null && d.spinHours !== undefined) lines.push(t("hours_spin", { h: num(d.spinHours), t: yearsDays(d.spinHours) }));
+  if (d.busyMinutes !== null && d.busyMinutes !== undefined) lines.push(t("hours_busy", { h: num(Math.floor(d.busyMinutes / 60)) }));
+  return lines;
+}
+// Hours; the meaning on hover, or written below on a phone (.more).
+function hoursCell(d) {
+  if (!d || d.hours === null || d.hours === undefined) return td(t("th_hours"), "—", "num");
+  const lines = hoursLines(d), c = el("span"), h = el("span", "tip", num(d.hours));
+  h.title = lines.join("\n");
+  c.append(h, ...lines.map((x) => el("span", "more", x)));
+  return td(t("th_hours"), c, "num");
+}
+// Bytes in decimal units, as the makers rate their disks: "55,7 TB", "860 GB".
+const total = (b) => (b >= 1e12 ? unit(b / 1e12, "terabyte", 1) : unit(b / 1e9, "gigabyte"));
+// Total read / written since the disk was made.
+function usageCell(d) {
+  const vals = d ? [d.readBytes, d.writtenBytes] : [];
+  if (!vals.some((v) => v !== null && v !== undefined)) return td(t("th_usage"), "—", "num");
+  const c = el("span", null, vals.map((v) => (v === null || v === undefined ? "—" : total(v))).join(" / "));
+  c.title = t("usage_title");
+  return td(t("th_usage"), c, "num");
+}
 function notesCell(d) {
   const c = el("td", "notes");
   c.dataset.label = t("th_notes");
@@ -418,13 +453,13 @@ function renderPools(pools) {
     }
     const table = el("table", "table disks");
     table.append(thead([[t("th_disk")], ["ZFS"], [t("th_errors"), "num"], ["SMART"], [t("th_temp"), "num"],
-      [t("th_sectors"), "num"], [t("th_hours"), "num"], [t("th_notes")]]));
+      [t("th_sectors"), "num"], [t("th_hours"), "num"], [t("th_usage"), "num"], [t("th_notes")]]));
     const body = el("tbody");
     for (const r of p.rows) {
       const tr = el("tr", r.kind === "group" ? "group" : null);
       if (r.kind === "group") {
         const c = el("td", null, groupName(r.name) + (r.state !== "ONLINE" ? ` · ${r.stateText}` : ""));
-        c.colSpan = 8;
+        c.colSpan = 9;
         tr.append(c);
       } else {
         const d = r.disk;
@@ -432,7 +467,7 @@ function renderPools(pools) {
         errs.title = t("errors_title");
         tr.append(diskNameCell(r.name, d, r.depth > 0), td("ZFS", el("span", "pill " + r.level, r.stateText)),
           td(t("th_errors"), errs, "num"), smartCell(d), tempCell(d), sectorsCell(d),
-          td(t("th_hours"), num(d && d.hours), "num"), notesCell(d));
+          hoursCell(d), usageCell(d), notesCell(d));
       }
       body.append(tr);
     }
@@ -452,7 +487,7 @@ function renderOthers(list) {
   $("others").replaceChildren(...list.map((d) => {
     const tr = el("tr");
     tr.append(diskNameCell(d.name, d, false), td(t("th_type"), d.type), smartCell(d), tempCell(d), sectorsCell(d),
-      td(t("th_hours"), num(d.hours), "num"), notesCell(d));
+      hoursCell(d), usageCell(d), notesCell(d));
     return tr;
   }));
 }
@@ -476,7 +511,7 @@ function renderBulk(b) {
   card.append(h);
   const table = el("table", "table disks");
   table.append(thead([[t("th_disk")], [t("th_role")], [t("th_space"), "num"], ["SMART"], [t("th_temp"), "num"],
-    [t("th_sectors"), "num"], [t("th_hours"), "num"], [t("th_notes")]]));
+    [t("th_sectors"), "num"], [t("th_hours"), "num"], [t("th_usage"), "num"], [t("th_notes")]]));
   const body = el("tbody");
   for (const r of b.disks) {
     const tr = el("tr");
@@ -484,7 +519,7 @@ function renderBulk(b) {
       : r.size ? el("span", r.pct >= 90 ? "t-bad" : r.pct >= 80 ? "t-warn" : null, `${r.used} / ${r.size} (${r.pct} %)`) : "—";
     tr.append(diskNameCell(`${r.label} · ${r.name}`, r.disk, false), td(t("th_role"), t("role_" + r.role)),
       td(t("th_space"), space, "num"), smartCell(r.disk), tempCell(r.disk), sectorsCell(r.disk),
-      td(t("th_hours"), num(r.disk && r.disk.hours), "num"), notesCell(r.disk));
+      hoursCell(r.disk), usageCell(r.disk), notesCell(r.disk));
     body.append(tr);
   }
   table.append(body);

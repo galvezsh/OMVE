@@ -16,6 +16,10 @@ check hdd-ok   '.smart and .passed and .realloc == 0 and .crc == 3 and .crc_base
 check hdd-bad  '.passed == false and .realloc == 24 and .pending == 8 and .uncorrectable == 2 and .temp == 56' hdd-bad.json 8 null
 check baseline '.realloc == 24 and .realloc_base == 10' hdd-bad.json 8 '{"realloc_base":10,"crc_base":0}'
 check nvme     '.smart and .rotational == false and .nvme.percentage_used == 3 and .nvme.spare == 100 and .realloc == null' nvme.json 0 null
+check use-hdd  '.read_bytes == 55740552238080 and .written_bytes == 11335728570368 and .spin_hours == 12294 and .busy_minutes == null' hdd-devstat.json 0 null
+check use-nvme '.read_bytes == 7868839424000 and .written_bytes == 11096207360000 and .busy_minutes == 975 and .spin_hours == null' nvme-use.json 0 null
+check use-none '.read_bytes == null and .written_bytes == null and .spin_hours == null and .busy_minutes == null' hdd-ok.json 0 null
+check use-asleep '.asleep and .read_bytes == 7' standby.json 2 '{"id":"id-use","read_bytes":7,"smart":true}'
 check standby  '.asleep and .temp == 38 and .checked == 1690000000' standby.json 2 '{"id":"id-standby","temp":38,"checked":1690000000,"smart":true}'
 check standby-first '.asleep and .smart == null' standby.json 2 null
 check nosmart  '.smart == false and .passed == null and .model == "QEMU HARDDISK" and .usb == false' nosmart.json 4 null
@@ -25,4 +29,7 @@ if jq -e '.usb and .model == "DataTraveler 3.0" and .size == 61530439680' >/dev/
 else
   echo "FAIL usb-model: $out"; fail=1
 fi
+# A value that the disk does not mark as valid is not shown.
+out=$(record "$(jq '.ata_device_statistics.pages[].table[].flags.valid = false' hdd-devstat.json)" 0 null id-inv /dev/x 1)
+if jq -e '.read_bytes == null and .spin_hours == null' >/dev/null <<< "$out"; then echo "ok   use-invalid"; else echo "FAIL use-invalid: $out"; fail=1; fi
 exit $fail

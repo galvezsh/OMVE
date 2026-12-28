@@ -10,4 +10,5 @@ python3 -m compileall -q src
 python3 tests/test-lang.py >/dev/null
 python3 tests/test-events.py >/dev/null
 bash tests/test-smart.sh >/dev/null
+node tests/test-disk-use.js >/dev/null
 echo "tests/run: all checks passed"

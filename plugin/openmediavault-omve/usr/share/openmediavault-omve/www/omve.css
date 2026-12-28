@@ -212,6 +212,9 @@ a.tile:hover { outline: 2px solid var(--accent); }
 .notes .none { color: var(--muted); }
 .t-warn { color: var(--warn); font-weight: 700; } .t-bad { color: var(--bad); font-weight: 700; }
 .zzz { color: var(--muted); font-size: .8rem; }
+.tip { cursor: help; text-decoration: underline dotted var(--muted); text-underline-offset: 3px; }
+.more { display: none; color: var(--muted); font-size: .8rem; }   /* a tooltip's text, for screens without hover */
+@media (max-width: 640px), (hover: none) { .more { display: block; } .tip { text-decoration: none; } }
 
 /* Events view */
 .evbar { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; }
